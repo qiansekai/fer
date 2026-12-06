@@ -337,7 +337,7 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 
 | 测试二进制 | 用例 | 默认行为 |
 |---|---:|---|
-| `src/lib.rs` 单元 | 174 | 全跑 |
+| `src/lib.rs` 单元 | 179 | 全跑 |
 | `src/bin/fer-gui` 单元 | 127 | 123 跑 / 4 ignored（窗口相关） |
 | `tests/integration.rs` | 1 | 跑 |
 | `tests/query_state.rs` | 26 | 跑 |
@@ -345,12 +345,30 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 | `tests/api_contract.rs` | 4 | 全 ignored（需 serve 实例） |
 | `tests/live_volume.rs` | 3 | 全 ignored（需管理员） |
 
-2026-11-11 实测：`cargo test --features gui` = **148 passed / 0 failed / 12 ignored**。
+2026-12-06 实测：`cargo test --features gui` = **329 passed / 0 failed / 16 ignored**。
+另对独立 serve 实例运行 `live_serve` / `api_contract`，9 项通过。
 
 真实卷测试断言：MFT 扫描 >10 万文件、`hosts` 命中、**硬链接别名 System32\ntdll.dll 命中**、
 元数据 size 真实、搜索 <1s。与 Everything(es) 交叉验证见提交历史中的验证记录。
 
 ## 实测性能（本机 6 卷 · 全盘 416.8 万条 · dump v3 · 2026-09 基准）
+
+2026-12 的查询优化与同快照对照见 [查询性能记录](docs/search-performance.md)。
+组合查询先用现有排序索引或 trigram posting 估计候选数量，小集合只检查剩余条件；
+宽泛查询继续使用并行整库求值。路径、大小、修改时间、创建时间的 top-N 优先读取已有
+排序索引，完整处理同值项后再截页；候选稀疏或同值项过多时使用线性选择。
+格式仍为 FERIDX01 v6，兼容 v3/v4/v5，无需重建索引。
+
+可重复基准入口为 `examples/search_bench.rs`：
+
+```powershell
+cargo run --release --example search_bench                         # 确定性的 100 万条数据
+cargo run --release --example search_bench -- <snapshot.feridx>    # 固定真实快照
+```
+
+输出包含每组查询的计数、全部结果 ID 的指纹、排序页指纹，以及 9 组采样的耗时中位数。
+快照模式的目录查询使用本仓库路径；其它机器可按实际路径调整。计时只覆盖热态引擎调用，
+不包括索引加载、HTTP 往返或 CLI 进程启动。
 
 CLI 全查询 3 轮取 min/median（每项均含进程启动 + dump mmap 加载）：
 

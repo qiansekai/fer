@@ -19,6 +19,7 @@
 //! letters with Unicode case (É/Ö/ü) compare bytewise. Extremely rare in
 //! Windows paths.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -876,14 +877,11 @@ impl MemIndex {
         let lo = self.by_path.partition_point(|&i| {
             ci_cmp(path_of(&self.entries, &self.paths, i), needle) == Ordering::Less
         });
-        let hi = self.by_path.partition_point(|&i| {
-            let p = path_of(&self.entries, &self.paths, i);
-            ci_cmp(p, needle) == Ordering::Less || ci_starts_with(p, needle)
-        });
-        self.by_path[lo..hi]
-            .iter()
-            .find(|&&i| ci_cmp(path_of(&self.entries, &self.paths, i), needle) == Ordering::Equal)
-            .map(|&i| i as usize)
+        self.by_path
+            .get(lo)
+            .copied()
+            .filter(|&i| ci_cmp(self.path_bytes(i as usize), needle) == Ordering::Equal)
+            .map(|i| i as usize)
     }
 
     /// Boundary-aware subtree enumeration: ids of every entry whose path is
@@ -892,58 +890,21 @@ impl MemIndex {
     /// The caller must lower the prefix (ASCII-CI is the engine-wide
     /// contract); trailing separators are tolerated (`D:\` → `d:`).
     pub fn subtree_ids(&self, prefix_lc: &[u8]) -> Vec<u32> {
-        let prefix_lc = trim_seps(prefix_lc);
-        if prefix_lc.is_empty() {
-            return Vec::new();
-        }
-        // The naive CI prefix range over `by_path` is a superset of the
-        // boundary-correct subtree; filter each candidate with a cheap
-        // component-boundary check (next byte after the prefix must be a
-        // separator or the path must end exactly at the prefix).
-        let lo = self.by_path.partition_point(|&i| {
-            ci_cmp(path_of(&self.entries, &self.paths, i), prefix_lc) == Ordering::Less
-        });
-        let hi = self.by_path.partition_point(|&i| {
-            let p = path_of(&self.entries, &self.paths, i);
-            ci_cmp(p, prefix_lc) == Ordering::Less || ci_starts_with(p, prefix_lc)
-        });
-        let mut idxs: Vec<u32> = self.by_path[lo..hi]
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let p = path_of(&self.entries, &self.paths, i);
-                p.len() == prefix_lc.len()
-                    || p[prefix_lc.len()] == b'\\'
-                    || p[prefix_lc.len()] == b'/'
-            })
-            .collect();
-        idxs.sort_unstable();
-        let mut out: Vec<u32> = idxs
-            .iter()
-            .map(|&i| self.entries[i as usize].id)
-            .collect();
-        out.sort_unstable();
-        out
+        // Builders assign dense ids and load_dump validates them: the two
+        // spaces coincide, so no second allocation or sort is necessary.
+        self.subtree_indexes(prefix_lc)
     }
 
     /// [`Self::subtree_ids`] in *index* space: entry-table indexes rather than
     /// dump ids. The monitor expresses its pending retirement set in indexes
-    /// ([`crate::monitor`]'s `Pending::removed`), and the two spaces only
-    /// coincide while the dump is dense — resolving a subtree rewrite through
-    /// ids would retire the wrong entries on a sparse one.
+    /// ([`crate::monitor`]'s `Pending::removed`). Both are dense today.
     pub fn subtree_indexes(&self, prefix_lc: &[u8]) -> Vec<u32> {
         let prefix_lc = trim_seps(prefix_lc);
         if prefix_lc.is_empty() {
             return Vec::new();
         }
-        let lo = self.by_path.partition_point(|&i| {
-            ci_cmp(path_of(&self.entries, &self.paths, i), prefix_lc) == Ordering::Less
-        });
-        let hi = self.by_path.partition_point(|&i| {
-            let p = path_of(&self.entries, &self.paths, i);
-            ci_cmp(p, prefix_lc) == Ordering::Less || ci_starts_with(p, prefix_lc)
-        });
-        let mut out: Vec<u32> = self.by_path[lo..hi]
+        let mut out: Vec<u32> = self
+            .path_prefix_indexes(prefix_lc)
             .iter()
             .copied()
             .filter(|&i| {
@@ -984,9 +945,167 @@ impl MemIndex {
     }
 
     /// Evaluate the whole query in memory; returns matching file ids ascending.
-    /// Independent terms evaluate on scoped threads (multi-scan queries then
-    /// cost one scan, not the sum); intersections stay sequential.
+    /// Start with a selective indexed term when possible, then test only its
+    /// candidates. Broad queries keep the parallel whole-index evaluator.
     pub fn search(&self, q: &Query) -> Vec<u32> {
+        if q.include.len() + q.exclude.len() <= 1 {
+            return self.search_eager(q);
+        }
+        let budget = (self.len() / 16).clamp(256, 131_072);
+        let seed = q
+            .include
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| self.estimate(t).map(|n| (i, n)))
+            .min_by_key(|&(_, n)| n)
+            .filter(|&(_, n)| n <= budget);
+        let Some((seed, _)) = seed else {
+            return self.search_eager(q);
+        };
+        let mut ids = self.eval(&q.include[seed]).into_owned();
+        for (i, term) in q.include.iter().enumerate() {
+            if ids.is_empty() {
+                return ids;
+            }
+            if i != seed {
+                self.filter_term(&mut ids, term, false);
+            }
+        }
+        for term in &q.exclude {
+            if ids.is_empty() {
+                break;
+            }
+            self.filter_term(&mut ids, term, true);
+        }
+        ids
+    }
+
+    /// Cardinality upper bounds from existing permutations/postings. Never
+    /// scan an arena or materialize a result just to choose a query seed.
+    fn estimate(&self, term: &Term) -> Option<usize> {
+        Some(match term {
+            Term::Name(s) if s.len() >= 3 && !self.trigrams.is_empty() => s
+                .as_bytes()
+                .windows(3)
+                .map(|w| self.trigram_posts(trigram(w)).len())
+                .min()?,
+            Term::Suffix(s) => self
+                .rev_prefix_indexes(s.chars().rev().collect::<String>().as_bytes())
+                .len(),
+            Term::Ext(list) => list
+                .iter()
+                .map(|s| {
+                    self.rev_prefix_indexes(
+                        format!(".{s}").chars().rev().collect::<String>().as_bytes(),
+                    )
+                    .len()
+                })
+                .sum(),
+            Term::PathPrefix(p) => self.path_prefix_indexes(p.as_bytes()).len(),
+            Term::Size { min, max } => self
+                .key_range(
+                    &self.by_size,
+                    |e| e.size,
+                    min.unwrap_or(0),
+                    max.unwrap_or(u64::MAX),
+                )
+                .len(),
+            Term::Mtime { min, max } => self
+                .key_range(
+                    &self.by_mtime,
+                    |e| e.mtime,
+                    min.unwrap_or(i64::MIN),
+                    max.unwrap_or(i64::MAX),
+                )
+                .len(),
+            Term::Ctime { min, max } => self
+                .key_range(
+                    &self.by_ctime,
+                    |e| e.ctime,
+                    min.unwrap_or(i64::MIN),
+                    max.unwrap_or(i64::MAX),
+                )
+                .len(),
+            Term::IsDir(true) => self.dir_ids.len(),
+            Term::IsDir(false) => self.file_ids.len(),
+            Term::Flag { bit, on } => {
+                let n = self.flag_ids(*bit).len();
+                if *on { n } else { self.len() - n }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Retain in place: ids already belong to this index and are ascending.
+    /// Complex matchers keep their existing evaluator and matching semantics.
+    fn filter_term(&self, ids: &mut Vec<u32>, term: &Term, exclude: bool) {
+        let mut retain = |matches: &dyn Fn(usize) -> bool| {
+            ids.retain(|&id| matches(id as usize) != exclude);
+        };
+        match term {
+            Term::Name(s) => {
+                let finder = memchr::memmem::Finder::new(s.as_bytes());
+                retain(&|i| finder.find(self.name_l_bytes(i)).is_some());
+            }
+            Term::Suffix(s) => {
+                let rev: String = s.chars().rev().collect();
+                retain(&|i| self.rev_bytes(i).starts_with(rev.as_bytes()));
+            }
+            Term::Ext(list) => {
+                let revs: Vec<String> = list
+                    .iter()
+                    .map(|s| format!(".{s}").chars().rev().collect())
+                    .collect();
+                retain(&|i| {
+                    revs.iter()
+                        .any(|r| self.rev_bytes(i).starts_with(r.as_bytes()))
+                });
+            }
+            Term::PathPrefix(p) => retain(&|i| ci_starts_with(self.path_bytes(i), p.as_bytes())),
+            Term::PathSubstr(p) => {
+                retain(&|i| path_contains(self.path_bytes(i), p.as_bytes(), false))
+            }
+            Term::PathComponent(list) => retain(&|i| {
+                list.iter()
+                    .any(|p| !p.is_empty() && path_contains(self.path_bytes(i), p.as_bytes(), true))
+            }),
+            Term::Size { min, max } => retain(&|i| {
+                (min.unwrap_or(0)..max.unwrap_or(u64::MAX)).contains(&self.entries[i].size)
+            }),
+            Term::Mtime { min, max } => retain(&|i| {
+                (min.unwrap_or(i64::MIN)..max.unwrap_or(i64::MAX)).contains(&self.entries[i].mtime)
+            }),
+            Term::Ctime { min, max } => retain(&|i| {
+                (min.unwrap_or(i64::MIN)..max.unwrap_or(i64::MAX)).contains(&self.entries[i].ctime)
+            }),
+            Term::IsDir(want) => retain(&|i| (self.entries[i].is_dir != 0) == *want),
+            Term::Flag { bit, on } => {
+                let mask = match bit {
+                    1 | 2 | 4 => *bit,
+                    _ => 8,
+                };
+                retain(&|i| (self.entries[i].flags & mask != 0) == *on);
+            }
+            Term::Regex(pattern) => {
+                let matches = self.scan_regex(pattern, Some(ids));
+                *ids = if exclude {
+                    subtract(ids, &matches)
+                } else {
+                    matches
+                };
+            }
+            _ => {
+                let matches = self.eval(term).into_owned();
+                *ids = if exclude {
+                    subtract(ids, &matches)
+                } else {
+                    intersect(ids, &matches)
+                };
+            }
+        }
+    }
+
+    fn search_eager(&self, q: &Query) -> Vec<u32> {
         let evals = |terms: &[Term]| -> Vec<IdSet<'_>> {
             if terms.len() > 1 {
                 std::thread::scope(|s| {
@@ -1059,13 +1178,6 @@ impl MemIndex {
         out
     }
 
-    /// Entry index of an id. Dump and in-memory builder ids are dense, so
-    /// direct indexing is sufficient; `None` protects callers from stale ids.
-    fn idx_of(&self, id: u32) -> Option<usize> {
-        let i = id as usize;
-        (i < self.entries.len()).then_some(i)
-    }
-
     /// Allocated bytes of entry `i`, with the same pre-v6 fallback
     /// [`MemIndex::hits`] reports (logical size).
     fn alloc_at(&self, i: usize) -> u64 {
@@ -1076,25 +1188,26 @@ impl MemIndex {
     /// ascending raw-path tie-break. Keep the two in lockstep — the overlay
     /// merge relies on both sides agreeing on one total order.
     fn cmp_entries(&self, a: usize, b: usize, sort: SortKey, desc: bool) -> Ordering {
+        let c = self.cmp_entry_key(a, b, sort);
+        let c = if desc { c.reverse() } else { c };
+        c.then_with(|| self.path_bytes(a).cmp(self.path_bytes(b)))
+    }
+
+    fn cmp_entry_key(&self, a: usize, b: usize, sort: SortKey) -> Ordering {
         let (ea, eb) = (&self.entries[a], &self.entries[b]);
-        let (pa, pb) = (
-            path_of(&self.entries, &self.paths, a as u32),
-            path_of(&self.entries, &self.paths, b as u32),
-        );
-        let mut c = match sort {
-            SortKey::Name => ci_cmp(basename_bytes(pa), basename_bytes(pb)),
+        match sort {
+            SortKey::Name => ci_cmp(
+                basename_bytes(self.path_bytes(a)),
+                basename_bytes(self.path_bytes(b)),
+            ),
             // ASCII-CI, matching the `by_path` permutation's order; the raw
             // path tie-break below keeps the order total.
-            SortKey::Path => ci_cmp(pa, pb),
+            SortKey::Path => ci_cmp(self.path_bytes(a), self.path_bytes(b)),
             SortKey::Size => ea.size.cmp(&eb.size),
             SortKey::Allocated => self.alloc_at(a).cmp(&self.alloc_at(b)),
             SortKey::Mtime => ea.mtime.cmp(&eb.mtime),
             SortKey::Ctime => ea.ctime.cmp(&eb.ctime),
-        };
-        if desc {
-            c = c.reverse();
         }
-        c.then_with(|| pa.cmp(pb))
     }
 
     /// Top-`limit` hits of `ids` in the requested order.
@@ -1108,22 +1221,22 @@ impl MemIndex {
         if limit == 0 {
             return Vec::new();
         }
+        if let Some(page) = self.sorted_index_page(ids, limit, sort, desc) {
+            return self.hits(&page, limit);
+        }
         // Drop ids this index cannot resolve, so the comparator below never
         // needs a fallback index.
         let mut buf: Vec<u32> = Vec::with_capacity(ids.len());
         for &id in ids {
-            if self.idx_of(id).is_some() {
+            if (id as usize) < self.len() {
                 buf.push(id);
             }
         }
         if buf.is_empty() {
             return Vec::new();
         }
-        let cmp = |a: u32, b: u32| -> Ordering {
-            // Both ids resolved during the filter pass above.
-            let (ia, ib) = (self.idx_of(a).unwrap_or(0), self.idx_of(b).unwrap_or(0));
-            self.cmp_entries(ia, ib, sort, desc)
-        };
+        let cmp =
+            |a: u32, b: u32| -> Ordering { self.cmp_entries(a as usize, b as usize, sort, desc) };
         if buf.len() > limit {
             buf.select_nth_unstable_by(limit - 1, |a, b| cmp(*a, *b));
             buf.truncate(limit);
@@ -1131,6 +1244,53 @@ impl MemIndex {
         buf.sort_unstable_by(|a, b| cmp(*a, *b));
         // Materialize in the sorted order (hits() preserves input order).
         self.hits(&buf, limit)
+    }
+
+    /// Walk an existing key permutation for broad, ascending unique id sets
+    /// (the search contract). Finish the entire boundary tie before taking N:
+    /// descending keys still break ties by ascending raw path. A work budget
+    /// bounds sparse matches / giant ties and falls back to selection.
+    fn sorted_index_page(
+        &self,
+        ids: &[u32],
+        limit: usize,
+        sort: SortKey,
+        desc: bool,
+    ) -> Option<Vec<u32>> {
+        let perm = match sort {
+            SortKey::Path => &self.by_path,
+            SortKey::Size => &self.by_size,
+            SortKey::Mtime => &self.by_mtime,
+            SortKey::Ctime => &self.by_ctime,
+            // by_name folds Unicode, whereas display sorting folds ASCII.
+            SortKey::Name | SortKey::Allocated => return None,
+        };
+        if ids.len() / 16 <= limit
+            || ids.last().is_some_and(|&id| id as usize >= self.len())
+            || !ids.windows(2).all(|w| w[0] < w[1])
+        {
+            return None;
+        }
+        let budget = (ids.len() / 16).clamp(256, 16_384);
+        let mut out = Vec::with_capacity(limit);
+        let mut boundary = None;
+        for step in 0..perm.len().min(budget) {
+            let id = perm[if desc { perm.len() - 1 - step } else { step }];
+            if let Some(last) = boundary
+                && self.cmp_entry_key(id as usize, last, sort) != Ordering::Equal
+            {
+                out.sort_unstable_by(|&a, &b| self.cmp_entries(a as usize, b as usize, sort, desc));
+                out.truncate(limit);
+                return Some(out);
+            }
+            if ids.binary_search(&id).is_ok() {
+                out.push(id);
+                if out.len() == limit {
+                    boundary = Some(id as usize);
+                }
+            }
+        }
+        None
     }
 
     /// Exclusive upper bound of an entry id in this index.
@@ -1199,24 +1359,24 @@ impl MemIndex {
             }
             Term::NameWild(p) => IdSet::Owned(self.scan_glob(&self.names, p, true)),
             Term::PathWild(p) => IdSet::Owned(self.scan_glob(&self.paths, p, false)),
-            Term::Size { min, max } => IdSet::Bits(self.range_bits(
+            Term::Size { min, max } => self.range_set(
                 &self.by_size,
                 |e| e.size,
                 min.unwrap_or(0),
                 max.unwrap_or(u64::MAX),
-            )),
-            Term::Mtime { min, max } => IdSet::Bits(self.range_bits_i64(
+            ),
+            Term::Mtime { min, max } => self.range_set(
                 &self.by_mtime,
                 |e| e.mtime,
                 min.unwrap_or(i64::MIN),
                 max.unwrap_or(i64::MAX),
-            )),
-            Term::Ctime { min, max } => IdSet::Bits(self.range_bits_i64(
+            ),
+            Term::Ctime { min, max } => self.range_set(
                 &self.by_ctime,
                 |e| e.ctime,
                 min.unwrap_or(i64::MIN),
                 max.unwrap_or(i64::MAX),
-            )),
+            ),
             Term::IsDir(b) => {
                 if *b {
                     IdSet::Borrowed(self.dir_ids.slice())
@@ -1225,20 +1385,15 @@ impl MemIndex {
                 }
             }
             Term::Flag { bit, on } => {
-                let list = match bit {
-                    1 => &self.hidden_ids,
-                    2 => &self.system_ids,
-                    4 => &self.readonly_ids,
-                    _ => &self.reparse_ids,
-                };
+                let list = self.flag_ids(*bit);
                 if *on {
-                    IdSet::Borrowed(list.slice())
+                    IdSet::Borrowed(list)
                 } else {
                     // Complement of a (small) flag list: a full bitmap minus
                     // the flagged ids — ~0.5ms instead of materializing a
                     // 4M-entry complement Vec.
                     let mut bits = Bitset::full(self.id_cap());
-                    bits.clear_ids(list.slice());
+                    bits.clear_ids(list);
                     IdSet::Bits(bits)
                 }
             }
@@ -1250,7 +1405,16 @@ impl MemIndex {
                 }
                 IdSet::Owned(out)
             }
-            Term::Regex(pat) => IdSet::Owned(self.scan_regex(pat)),
+            Term::Regex(pat) => IdSet::Owned(self.scan_regex(pat, None)),
+        }
+    }
+
+    fn flag_ids(&self, bit: u8) -> &[u32] {
+        match bit {
+            1 => &self.hidden_ids,
+            2 => &self.system_ids,
+            4 => &self.readonly_ids,
+            _ => &self.reparse_ids,
         }
     }
 
@@ -1260,10 +1424,25 @@ impl MemIndex {
     /// scan (every match must contain at least one extracted literal);
     /// candidates are then verified with the full regex on the entry's own
     /// bytes. Patterns with no usable literal keep the per-entry scan.
-    fn scan_regex(&self, pattern: &str) -> Vec<u32> {
+    fn scan_regex(&self, pattern: &str, candidates: Option<&[u32]>) -> Vec<u32> {
         let re = regex::bytes::Regex::new(pattern).expect("regex pattern validated at parse");
+        let seeds = regex_literal_seeds(pattern);
+        if let Some(ids) = candidates {
+            return ids
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let name = self.name_l_bytes(i as usize);
+                    seeds.as_ref().is_none_or(|seeds| {
+                        seeds
+                            .iter()
+                            .any(|s| memchr::memmem::find(name, s).is_some())
+                    }) && re.is_match(name)
+                })
+                .collect();
+        }
         let mut out = Vec::new();
-        if let Some(seeds) = regex_literal_seeds(pattern) {
+        if let Some(seeds) = seeds {
             let mut cands: Vec<u32> = Vec::new();
             for seed in &seeds {
                 cands = union(&cands, &self.scan_name_hits(seed));
@@ -1324,10 +1503,11 @@ impl MemIndex {
         {
             let mut out = Vec::with_capacity(cands.len());
             let names = self.names.slice();
-            for idx in cands {
+            let finder = memchr::memmem::Finder::new(needle);
+            for &idx in cands.iter() {
                 let e = &self.entries[idx as usize];
                 let name = &names[e.name_off as usize..e.name_off as usize + e.name_len as usize];
-                if memchr::memmem::find(name, needle).is_some() {
+                if finder.find(name).is_some() {
                     out.push(idx);
                 }
             }
@@ -1371,43 +1551,35 @@ impl MemIndex {
         out
     }
 
-    /// Trigram prefilter: intersect the posting lists of the needle's distinct
-    /// trigrams, starting from the shortest list; returns candidate entry
-    /// indices ascending, or None when the trigram index is absent (v3/v4
-    /// dumps load with empty sections and fall back to the arena scan).
-    /// Soundness: a name containing the needle contains every distinct trigram
-    /// of the needle, so the intersection is a superset of the matches.
-    fn trigram_candidates(&self, needle: &[u8]) -> Option<Vec<u32>> {
+    /// Start with the shortest posting and intersect while the candidate set
+    /// is large. Tiny sets go straight to full-needle verification. Resolve
+    /// postings once, rather than repeating binary searches inside the sort.
+    fn trigram_candidates(&self, needle: &[u8]) -> Option<Cow<'_, [u32]>> {
         if self.trigrams.is_empty() {
             return None;
         }
-        let mut ts: Vec<u32> = Vec::new();
-        for w in needle.windows(3) {
-            let t = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32;
-            if ts.last() != Some(&t) {
-                ts.push(t);
-            }
-        }
-        let posts_of = |t: u32| -> &[u32] {
-            let pos = self.trigrams.partition_point(|&x| x < t);
-            if pos < self.trigrams.len() && self.trigrams[pos] == t {
-                let s = self.trig_offs[pos] as usize;
-                let e = self.trig_offs[pos + 1] as usize;
-                &self.trig_posts.slice()[s..e]
-            } else {
-                &[]
-            }
-        };
-        // shortest posting first (cheapest intersection)
-        ts.sort_unstable_by_key(|&t| posts_of(t).len());
-        let mut cands: Vec<u32> = posts_of(ts[0]).to_vec();
-        for t in &ts[1..] {
-            cands = intersect(&cands, posts_of(*t));
-            if cands.is_empty() {
+        let mut lists: Vec<_> = needle
+            .windows(3)
+            .map(|w| self.trigram_posts(trigram(w)))
+            .collect();
+        lists.sort_unstable_by_key(|p| p.len());
+        let mut candidates = Cow::Borrowed(lists[0]);
+        for list in &lists[1..] {
+            if candidates.len() <= 64 {
                 break;
             }
+            if !std::ptr::eq(candidates.as_ref(), *list) {
+                candidates = Cow::Owned(intersect(&candidates, list));
+            }
         }
-        Some(cands)
+        Some(candidates)
+    }
+
+    fn trigram_posts(&self, trigram: u32) -> &[u32] {
+        let Ok(pos) = self.trigrams.binary_search(&trigram) else {
+            return &[];
+        };
+        &self.trig_posts[self.trig_offs[pos] as usize..self.trig_offs[pos + 1] as usize]
     }
 
     /// ASCII-case-insensitive substring scan over the (original-case) path
@@ -1461,8 +1633,6 @@ impl MemIndex {
         let f = fold(needle[0]);
         let alt = if f.is_ascii_lowercase() {
             Some(f - 32)
-        } else if f.is_ascii_uppercase() {
-            Some(f + 32)
         } else {
             None
         };
@@ -1509,6 +1679,12 @@ impl MemIndex {
     }
 
     fn range_by_rev(&self, rev: &[u8]) -> Vec<u32> {
+        let mut out = self.rev_prefix_indexes(rev).to_vec();
+        out.sort_unstable();
+        out
+    }
+
+    fn rev_prefix_indexes(&self, rev: &[u8]) -> &[u32] {
         // Both predicates must be monotone over the sorted permutation:
         // "r < rev" is false→true; "r < rev OR starts_with" is true→false.
         let lo = self
@@ -1518,16 +1694,17 @@ impl MemIndex {
             let r = rev_of(&self.entries, &self.revs, i);
             r < rev || (r.len() >= rev.len() && &r[..rev.len()] == rev)
         });
-        let mut out: Vec<u32> = self.by_rev[lo..hi]
-            .iter()
-            .map(|&i| self.entries[i as usize].id)
-            .collect();
-        out.sort_unstable();
-        out
+        &self.by_rev[lo..hi]
     }
 
     /// CI prefix range over the CI-sorted path permutation.
     fn range_by_path_prefix(&self, prefix: &[u8]) -> Vec<u32> {
+        let mut out = self.path_prefix_indexes(prefix).to_vec();
+        out.sort_unstable();
+        out
+    }
+
+    fn path_prefix_indexes(&self, prefix: &[u8]) -> &[u32] {
         let lo = self.by_path.partition_point(|&i| {
             ci_cmp(path_of(&self.entries, &self.paths, i), prefix) == Ordering::Less
         });
@@ -1535,42 +1712,41 @@ impl MemIndex {
             let p = path_of(&self.entries, &self.paths, i);
             ci_cmp(p, prefix) == Ordering::Less || ci_starts_with(p, prefix)
         });
-        let mut out: Vec<u32> = self.by_path[lo..hi]
-            .iter()
-            .map(|&i| self.entries[i as usize].id)
-            .collect();
-        out.sort_unstable();
-        out
+        &self.by_path[lo..hi]
     }
 
-    /// Attribute range as a bitmap: two partition points over the key-sorted
-    /// permutation, then one bit-set per entry in the range — no copy of the
-    /// permutation slice and no re-sort (the old path paid both; ~47ms for
-    /// `dm:thisweek` becomes ~10ms).
-    fn range_bits(&self, perm: &[u32], key: impl Fn(&Entry) -> u64, lo: u64, hi: u64) -> Bitset {
-        let mut bits = Bitset::new(self.entries.len() as u32);
-        let a = perm.partition_point(|&i| key(&self.entries[i as usize]) < lo);
-        let b = perm.partition_point(|&i| key(&self.entries[i as usize]) < hi);
-        for &i in &perm[a..b] {
-            bits.set(self.entries[i as usize].id);
-        }
-        bits
-    }
-
-    fn range_bits_i64(
+    /// Tiny ranges need only a sorted id list; broad ranges use a bitmap.
+    /// In particular an empty range must not allocate a full-index bitmap.
+    fn range_set<K: Ord>(
         &self,
         perm: &[u32],
-        key: impl Fn(&Entry) -> i64,
-        lo: i64,
-        hi: i64,
-    ) -> Bitset {
+        key: impl Fn(&Entry) -> K,
+        lo: K,
+        hi: K,
+    ) -> IdSet<'static> {
+        let range = self.key_range(perm, key, lo, hi);
+        if range.len() <= 64 {
+            let mut ids = range.to_vec();
+            ids.sort_unstable();
+            return IdSet::Owned(ids);
+        }
         let mut bits = Bitset::new(self.entries.len() as u32);
+        for &i in range {
+            bits.set(i);
+        }
+        IdSet::Bits(bits)
+    }
+
+    fn key_range<'a, K: Ord>(
+        &self,
+        perm: &'a [u32],
+        key: impl Fn(&Entry) -> K,
+        lo: K,
+        hi: K,
+    ) -> &'a [u32] {
         let a = perm.partition_point(|&i| key(&self.entries[i as usize]) < lo);
         let b = perm.partition_point(|&i| key(&self.entries[i as usize]) < hi);
-        for &i in &perm[a..b] {
-            bits.set(self.entries[i as usize].id);
-        }
-        bits
+        &perm[a..b]
     }
 
     /// Glob scan. Three layers, in order:
@@ -1839,7 +2015,7 @@ fn build_trigrams(names: &[u8], entries: &[Entry]) -> (Vec<u32>, Vec<u32>, Vec<u
         epoch = epoch.wrapping_add(1);
         let name = &names[e.name_off as usize..e.name_off as usize + e.name_len as usize];
         for w in name.windows(3) {
-            let t = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32;
+            let t = trigram(w);
             // open addressing: 24-bit trigram hashed into 256 slots
             let mut slot = (t as usize) & 255;
             loop {
@@ -1870,7 +2046,7 @@ fn build_trigrams(names: &[u8], entries: &[Entry]) -> (Vec<u32>, Vec<u32>, Vec<u
         epoch = epoch.wrapping_add(1);
         let name = &names[e.name_off as usize..e.name_off as usize + e.name_len as usize];
         for w in name.windows(3) {
-            let t = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32;
+            let t = trigram(w);
             let mut slot = (t as usize) & 255;
             loop {
                 if dedup[slot].0 != epoch {
@@ -1971,6 +2147,37 @@ fn basename_bytes(p: &[u8]) -> &[u8] {
 #[inline]
 fn fold(b: u8) -> u8 {
     if b.is_ascii_uppercase() { b + 32 } else { b }
+}
+
+fn trigram(w: &[u8]) -> u32 {
+    ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32
+}
+
+/// Candidate-side counterpart of the arena path scan. Boundary and ASCII
+/// folding checks are shared with the whole-index evaluator.
+fn path_contains(path: &[u8], needle: &[u8], boundary: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let first = fold(needle[0]);
+    let mut from = 0;
+    while from < path.len() {
+        let rel = if first.is_ascii_lowercase() {
+            memchr::memchr2(first, first - 32, &path[from..])
+        } else {
+            memchr::memchr(first, &path[from..])
+        };
+        let Some(rel) = rel else { break };
+        let pos = from + rel;
+        if pos + needle.len() <= path.len()
+            && ci_eq_at(path, pos, needle)
+            && (!boundary || path_component_at(path, pos, needle.len(), 0, path.len()))
+        {
+            return true;
+        }
+        from = pos + 1;
+    }
+    false
 }
 
 /// Folded comparison of `hay[pos..pos+len]` against the (lowercased) needle.
@@ -2663,6 +2870,271 @@ mod tests {
     }
 
     #[test]
+    fn candidate_filters_match_full_evaluation() {
+        let mut b = MemBuilder::default();
+        for (i, path) in [
+            r"D:\fixture\MAIN.RS",
+            r"d:\fixture\main.rss",
+            r"D:\fixture\a.gitb\lib.rs",
+            r"D:\fixture\.Git\lib.rs",
+            r"D:\fixture\node_modules\readme.txt",
+            r"D:\fixture\node_modules_old\ReadMe.TXT",
+            r"D:\fixture2\main.rs",
+            r"D:\fixture\子目录\报告.RS",
+            r"D:\fixture\ÄÖÉ.txt",
+            r"D:\fixture\a/foo/bar",
+            r"D:\fixture\bfooBAR.txt",
+            r"D:\fixture\foo\bar",
+            r"D:\fixture\İ.rs",
+            r"D:\fixture\nested\.git",
+            r"D:\fixture",
+            r"D:\other\",
+        ]
+        .iter()
+        .enumerate()
+        {
+            b.push(
+                path,
+                EntryMeta {
+                    is_dir: i % 5 == 0,
+                    size: [0, 1, 1024, u64::MAX][i % 4],
+                    mtime: [i64::MIN, 0, 1, i64::MAX][i % 4],
+                    ctime: i as i64,
+                    flags: i as u8,
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let mem = b.finish();
+        let terms = [
+            "main",
+            "m",
+            "missing",
+            "报告",
+            "äöé",
+            "*.rs",
+            "*.报告",
+            "ext:rs,txt,rs",
+            "ext:missing",
+            "size:0",
+            "size:>1kb",
+            "size:<1kb",
+            "dm:1970-01-01",
+            "dc:1970-01-01",
+            "type:file",
+            "type:dir",
+            "hidden:true",
+            "hidden:false",
+            "system:true",
+            "readonly:false",
+            "reparse:true",
+            r"parent:D:\fixture",
+            r"parent:D:\fixture\",
+            r"path:D:\missing",
+            r"fixture\a",
+            "skip:.git,node_modules",
+            "skip:foo/bar",
+            "skip:报告.rs",
+            "regex:.*\\.rs$",
+            "a?c",
+            "ma*",
+            "m*",
+            "*foo*bar",
+            r"D:\fixture\*",
+            "*",
+            "???",
+        ];
+        let all = mem.all_ids();
+        for raw in terms {
+            let q = Query::parse(raw).unwrap();
+            let term = q.include.first().or_else(|| q.exclude.first()).unwrap();
+            let expected = mem.eval(term).into_owned();
+            for exclude in [false, true] {
+                let mut ids = all.clone();
+                mem.filter_term(&mut ids, term, exclude);
+                assert_eq!(
+                    ids,
+                    if exclude {
+                        subtract(&all, &expected)
+                    } else {
+                        expected.clone()
+                    },
+                    "{raw} exclude={exclude}"
+                );
+            }
+            for seed in [
+                r"parent:D:\fixture",
+                "ext:rs",
+                "main",
+                "size:0",
+                "hidden:true",
+                "type:dir",
+                "missing",
+            ] {
+                for combined in [
+                    format!("{seed} {raw}"),
+                    format!("{raw} {seed}"),
+                    format!("{seed} !{raw}"),
+                ] {
+                    let q = Query::parse(&combined).unwrap();
+                    assert_eq!(mem.search(&q), mem.search_eager(&q), "{combined}");
+                }
+            }
+        }
+        for raw in [
+            "",
+            "!main !hidden:true",
+            "type:file type:dir",
+            "missing skip:.git",
+        ] {
+            let q = Query::parse(raw).unwrap();
+            assert_eq!(mem.search(&q), mem.search_eager(&q), "{raw}");
+            assert!(MemBuilder::default().finish().search(&q).is_empty());
+        }
+    }
+
+    #[test]
+    fn sorted_permutation_page_matches_full_sort() {
+        let mut b = MemBuilder::default();
+        for i in 0..4096 {
+            b.push(
+                &format!(
+                    r"D:\sort\{:04}\{}.txt",
+                    (4095 - i) / 3,
+                    ["ÉFILE", "ÉFile", "éfile"][i as usize % 3]
+                ),
+                EntryMeta {
+                    size: (i / 7) as u64,
+                    mtime: i / 5,
+                    ctime: 0,
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let mem = b.finish();
+        let all = mem.all_ids();
+        let mut shuffled = all.clone();
+        shuffled.reverse();
+        shuffled.extend([u32::MAX, 0, 7]);
+        let sparse: Vec<_> = all.iter().copied().filter(|i| i % 3 == 0).collect();
+        for ids in [&all, &shuffled, &sparse] {
+            for key in SortKey::ALL {
+                for desc in [false, true] {
+                    let mut expected = mem.hits(ids, usize::MAX);
+                    expected.sort_by(|a, b| key.cmp_hits(a, b, desc));
+                    for limit in [0, 1, 17, 100, usize::MAX] {
+                        let got = mem.hits_sorted(ids, limit, key, desc);
+                        assert_eq!(
+                            got.iter().map(|h| &h.path).collect::<Vec<_>>(),
+                            expected
+                                .iter()
+                                .take(limit)
+                                .map(|h| &h.path)
+                                .collect::<Vec<_>>(),
+                            "{key:?} desc={desc} limit={limit}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            mem.sorted_index_page(&all, 17, SortKey::Size, true)
+                .is_some()
+        );
+        assert!(
+            mem.sorted_index_page(&all, 17, SortKey::Ctime, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn trigram_pruning_matches_naive_substrings() {
+        let mut b = MemBuilder::default();
+        for i in 0..1000 {
+            b.push(
+                &format!(r"D:\names\readme_{:04}_abcabc_报告.txt", i * 7919 % 1000),
+                EntryMeta::default(),
+            );
+        }
+        let mem = b.finish();
+        for needle in [
+            "readme",
+            "readme_0001",
+            "999_abc",
+            "abcabc",
+            "cabca",
+            "abcabca",
+            "报告",
+            "报告.txt",
+            "missing",
+        ] {
+            let expected: Vec<_> = (0..mem.len())
+                .filter(|&i| {
+                    mem.name_l_bytes(i)
+                        .windows(needle.len())
+                        .any(|w| w == needle.as_bytes())
+                })
+                .map(|i| i as u32)
+                .collect();
+            assert_eq!(mem.scan_names(needle.as_bytes()), expected, "{needle}");
+        }
+    }
+
+    #[test]
+    fn attribute_ranges_match_entry_scan_at_list_bitmap_boundary() {
+        let mut b = MemBuilder::default();
+        for i in 0..200 {
+            b.push(
+                &format!(r"D:\range\file{i}"),
+                EntryMeta {
+                    size: (199 - i) as u64,
+                    mtime: i - 100,
+                    ctime: 100 - i,
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let mem = b.finish();
+        for count in [0, 1, 63, 64, 65, 200] {
+            let ids = mem
+                .range_set(&mem.by_size, |e| e.size, 0, count)
+                .into_owned();
+            assert_eq!(
+                ids,
+                mem.entries
+                    .iter()
+                    .filter(|e| e.size < count)
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>()
+            );
+            let ids = mem
+                .range_set(&mem.by_mtime, |e| e.mtime, -100, count as i64 - 100)
+                .into_owned();
+            assert_eq!(
+                ids,
+                mem.entries
+                    .iter()
+                    .filter(|e| e.mtime < count as i64 - 100)
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_path_lookup_rejects_longer_prefix_matches() {
+        let mut b = MemBuilder::default();
+        for path in [r"D:\proj2", r"D:\proj\child", r"D:\PROJ", r"D:\proj3"] {
+            b.push(path, EntryMeta::default());
+        }
+        let mem = b.finish();
+        assert_eq!(mem.find_path_idx(r"d:\proj"), Some(2));
+        assert_eq!(mem.find_path_idx(r"d:\pro"), None);
+        assert_eq!(mem.find_path_idx(r"d:\proj0"), None);
+        assert_eq!(mem.subtree_ids(br"d:\proj"), vec![1, 2]);
+    }
+
+    #[test]
     fn bitset_roundtrip_and_ops() {
         let n = 130u32; // spans 3 words with a masked tail
         let mut b = Bitset::new(n);
@@ -2905,7 +3377,11 @@ mod tests {
         // to retire the record as a whole, which needs every alias — find_frn
         // alone only ever sees the first one.
         let mut b = MemBuilder::default();
-        let alias = |size: u64, frn: Option<u64>| EntryMeta { size, frn, ..Default::default() };
+        let alias = |size: u64, frn: Option<u64>| EntryMeta {
+            size,
+            frn,
+            ..Default::default()
+        };
         b.push(r"D:\links\h1.bin", alias(7, Some(70)));
         b.push(r"D:\links\h2.bin", alias(7, Some(70)));
         b.push(r"D:\links\h3.bin", alias(7, Some(70)));
@@ -2942,7 +3418,14 @@ mod tests {
         // must be refused at load: the monitor's flush would otherwise copy
         // tens of GB into a fresh arena and abort on allocation failure.
         let mut b = MemBuilder::default();
-        b.push(r"D:\a.txt", EntryMeta { size: 1, frn: Some(1), ..Default::default() });
+        b.push(
+            r"D:\a.txt",
+            EntryMeta {
+                size: 1,
+                frn: Some(1),
+                ..Default::default()
+            },
+        );
         let idx = b.finish();
         let dir = std::env::temp_dir().join(format!("fer-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3179,7 +3662,17 @@ mod tests {
             "v4 loads without a trigram index"
         );
         // ≥3-byte needles fall back to the arena scan with identical results
-        for q in ["report", "rs", "*.rs", "ext:rs", "regex:rs", "!hidden:true"] {
+        for q in [
+            "report",
+            "rs",
+            "*.rs",
+            "ext:rs",
+            "regex:rs",
+            "!hidden:true",
+            r"parent:D:\proj ext:rs !hidden:true",
+            "ext:rs size:>0 skip:src",
+            "ext:rs regex:.*rs$",
+        ] {
             assert_eq!(
                 loaded.search(&Query::parse(q).unwrap()),
                 mem.search(&Query::parse(q).unwrap()),
@@ -3221,7 +3714,18 @@ mod tests {
         for i in 0..mem.len() {
             assert_eq!(loaded.meta_at(i).allocated, mem.meta_at(i).allocated);
         }
-        for q in ["rep", "report", "报告", "年度", "main", "rs", "zzz"] {
+        for q in [
+            "rep",
+            "report",
+            "报告",
+            "年度",
+            "main",
+            "rs",
+            "zzz",
+            r"parent:D:\proj ext:rs !hidden:true",
+            "ext:rs size:>0 skip:src",
+            "ext:rs regex:.*rs$",
+        ] {
             assert_eq!(
                 loaded.search(&Query::parse(q).unwrap()),
                 mem.search(&Query::parse(q).unwrap()),
@@ -3363,6 +3867,9 @@ mod tests {
             "a?c",
             "regex:rs",
             "!hidden:true",
+            r"parent:D:\proj ext:rs !hidden:true",
+            "ext:rs size:>0 skip:src",
+            "ext:rs regex:.*rs$",
         ] {
             assert_eq!(
                 loaded.search(&Query::parse(q).unwrap()),
