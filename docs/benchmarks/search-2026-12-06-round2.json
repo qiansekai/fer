@@ -1,0 +1,742 @@
+{
+  "baseline_commit": "fb04384",
+  "date": "2026-12-06",
+  "unit": "microseconds",
+  "samples": 9,
+  "sample_min_ms": 25,
+  "dump_sha256": "E60CEA3C72BF60F3D4293E7651733E36838173DC6B1BD51ED03119C6C33C9391",
+  "fixtures": {
+    "real": {
+      "before": {
+        "entries": 4687638,
+        "queries": [
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 71.0,
+            "median_us": 5.106699346405229,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src ext:rs"
+          },
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 22.2,
+            "median_us": 4.357922259020394,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src size:>1kb type:file !hidden:true"
+          },
+          {
+            "count": 33,
+            "fingerprint": "6614a8b5548164e5",
+            "first_us": 15.6,
+            "median_us": 4.076100423866971,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src skip:.git,node_modules"
+          },
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 187.1,
+            "median_us": 199.03228346456692,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src regex:.*\\.rs$"
+          },
+          {
+            "count": 867,
+            "fingerprint": "ac96da7f4a1dec70",
+            "first_us": 224.0,
+            "median_us": 145.0051724137931,
+            "query": "cargo.toml type:file !hidden:true"
+          },
+          {
+            "count": 13166,
+            "fingerprint": "ee4b3dcab4d34856",
+            "first_us": 6056.9,
+            "median_us": 2190.2000000000003,
+            "query": "ext:rs size:>1kb skip:node_modules,.git"
+          },
+          {
+            "count": 16396,
+            "fingerprint": "959f8f9c62e7ac36",
+            "first_us": 335.0,
+            "median_us": 234.3093457943925,
+            "query": "ext:rs"
+          },
+          {
+            "count": 4102125,
+            "fingerprint": "dfe55ac531ca49f7",
+            "first_us": 22569.4,
+            "median_us": 6495.26,
+            "query": "type:file"
+          },
+          {
+            "count": 60788,
+            "fingerprint": "bb67e7054cbd6d46",
+            "first_us": 765.9,
+            "median_us": 270.6645161290323,
+            "query": "size:>1mb"
+          },
+          {
+            "count": 21915,
+            "fingerprint": "9a81567d206205a3",
+            "first_us": 2978.8,
+            "median_us": 677.3131578947368,
+            "query": "readme"
+          },
+          {
+            "count": 254484,
+            "fingerprint": "41991e11e81e3664",
+            "first_us": 207409.6,
+            "median_us": 153407.3,
+            "query": "a?c*"
+          },
+          {
+            "count": 0,
+            "fingerprint": "cbf29ce484222325",
+            "first_us": 86673.79999999999,
+            "median_us": 87331.3,
+            "query": "kita\\coding"
+          },
+          {
+            "count": 4687638,
+            "fingerprint": "a1ada7cbac736b14",
+            "first_us": 4812.6,
+            "median_us": 6193.9,
+            "query": ""
+          }
+        ],
+        "sorts": [
+          {
+            "desc": false,
+            "fingerprint": "f7281d47d662c547",
+            "first_us": 558756.9,
+            "median_us": 586081.6,
+            "sort": "name"
+          },
+          {
+            "desc": true,
+            "fingerprint": "344173cd11862f7e",
+            "first_us": 524775.8,
+            "median_us": 593678.2000000001,
+            "sort": "name"
+          },
+          {
+            "desc": false,
+            "fingerprint": "57b5226c80278649",
+            "first_us": 2581.1,
+            "median_us": 3932.8,
+            "sort": "path"
+          },
+          {
+            "desc": true,
+            "fingerprint": "a13c45adb1790525",
+            "first_us": 3515.0,
+            "median_us": 3452.2250000000004,
+            "sort": "path"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9e97b3ddbb41211f",
+            "first_us": 134153.6,
+            "median_us": 160557.8,
+            "sort": "size"
+          },
+          {
+            "desc": true,
+            "fingerprint": "5d8a99148a8331d3",
+            "first_us": 12334.3,
+            "median_us": 5373.62,
+            "sort": "size"
+          },
+          {
+            "desc": false,
+            "fingerprint": "0d80d222625c88ec",
+            "first_us": 704364.4,
+            "median_us": 324623.3,
+            "sort": "allocated"
+          },
+          {
+            "desc": true,
+            "fingerprint": "5d8a99148a8331d3",
+            "first_us": 119634.7,
+            "median_us": 120572.9,
+            "sort": "allocated"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9244d956bfe22a90",
+            "first_us": 2139.9,
+            "median_us": 2109.3416666666667,
+            "sort": "mtime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "bfd37b03df1b476f",
+            "first_us": 3203.2,
+            "median_us": 2090.2846153846153,
+            "sort": "mtime"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9055aa96013e831c",
+            "first_us": 2421.2999999999997,
+            "median_us": 2334.3272727272724,
+            "sort": "ctime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "3b39a630d97ff000",
+            "first_us": 2327.3,
+            "median_us": 2092.125,
+            "sort": "ctime"
+          }
+        ]
+      },
+      "after": {
+        "entries": 4687638,
+        "queries": [
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 71.0,
+            "median_us": 4.469802244788883,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src ext:rs"
+          },
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 18.6,
+            "median_us": 3.8031335564344393,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src size:>1kb type:file !hidden:true"
+          },
+          {
+            "count": 33,
+            "fingerprint": "6614a8b5548164e5",
+            "first_us": 15.400000000000002,
+            "median_us": 4.079441997063142,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src skip:.git,node_modules"
+          },
+          {
+            "count": 30,
+            "fingerprint": "67d72064a4388c72",
+            "first_us": 218.9,
+            "median_us": 93.01518518518517,
+            "query": "parent:D:\\Kita-Tools\\Coding\\fer\\src regex:.*\\.rs$"
+          },
+          {
+            "count": 867,
+            "fingerprint": "ac96da7f4a1dec70",
+            "first_us": 171.8,
+            "median_us": 43.25484429065744,
+            "query": "cargo.toml type:file !hidden:true"
+          },
+          {
+            "count": 13166,
+            "fingerprint": "ee4b3dcab4d34856",
+            "first_us": 1630.1,
+            "median_us": 1220.857142857143,
+            "query": "ext:rs size:>1kb skip:node_modules,.git"
+          },
+          {
+            "count": 16396,
+            "fingerprint": "959f8f9c62e7ac36",
+            "first_us": 210.6,
+            "median_us": 138.46906077348066,
+            "query": "ext:rs"
+          },
+          {
+            "count": 4102125,
+            "fingerprint": "dfe55ac531ca49f7",
+            "first_us": 8145.5,
+            "median_us": 5167.62,
+            "query": "type:file"
+          },
+          {
+            "count": 60788,
+            "fingerprint": "bb67e7054cbd6d46",
+            "first_us": 546.1,
+            "median_us": 257.2622448979592,
+            "query": "size:>1mb"
+          },
+          {
+            "count": 21915,
+            "fingerprint": "9a81567d206205a3",
+            "first_us": 2125.4,
+            "median_us": 622.9756097560976,
+            "query": "readme"
+          },
+          {
+            "count": 254484,
+            "fingerprint": "41991e11e81e3664",
+            "first_us": 1658.9,
+            "median_us": 946.774074074074,
+            "query": "a?c*"
+          },
+          {
+            "count": 0,
+            "fingerprint": "cbf29ce484222325",
+            "first_us": 83471.7,
+            "median_us": 90223.2,
+            "query": "kita\\coding"
+          },
+          {
+            "count": 4687638,
+            "fingerprint": "a1ada7cbac736b14",
+            "first_us": 4759.8,
+            "median_us": 7354.2,
+            "query": ""
+          }
+        ],
+        "sorts": [
+          {
+            "desc": false,
+            "fingerprint": "f7281d47d662c547",
+            "first_us": 113016.5,
+            "median_us": 461.4727272727273,
+            "sort": "name"
+          },
+          {
+            "desc": true,
+            "fingerprint": "344173cd11862f7e",
+            "first_us": 450.3,
+            "median_us": 443.19122807017544,
+            "sort": "name"
+          },
+          {
+            "desc": false,
+            "fingerprint": "57b5226c80278649",
+            "first_us": 398.8,
+            "median_us": 426.8084745762712,
+            "sort": "path"
+          },
+          {
+            "desc": true,
+            "fingerprint": "a13c45adb1790525",
+            "first_us": 436.7,
+            "median_us": 404.13548387096773,
+            "sort": "path"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9e97b3ddbb41211f",
+            "first_us": 26592.399999999998,
+            "median_us": 24207.449999999997,
+            "sort": "size"
+          },
+          {
+            "desc": true,
+            "fingerprint": "5d8a99148a8331d3",
+            "first_us": 1055.9,
+            "median_us": 426.56779661016947,
+            "sort": "size"
+          },
+          {
+            "desc": false,
+            "fingerprint": "0d80d222625c88ec",
+            "first_us": 83378.7,
+            "median_us": 75942.4,
+            "sort": "allocated"
+          },
+          {
+            "desc": true,
+            "fingerprint": "5d8a99148a8331d3",
+            "first_us": 13737.3,
+            "median_us": 14194.65,
+            "sort": "allocated"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9244d956bfe22a90",
+            "first_us": 706.5,
+            "median_us": 462.0109090909091,
+            "sort": "mtime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "bfd37b03df1b476f",
+            "first_us": 472.4,
+            "median_us": 432.58103448275864,
+            "sort": "mtime"
+          },
+          {
+            "desc": false,
+            "fingerprint": "9055aa96013e831c",
+            "first_us": 470.0,
+            "median_us": 392.35,
+            "sort": "ctime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "3b39a630d97ff000",
+            "first_us": 397.8,
+            "median_us": 400.24603174603175,
+            "sort": "ctime"
+          }
+        ]
+      }
+    },
+    "synthetic": {
+      "before": {
+        "entries": 1000000,
+        "queries": [
+          {
+            "count": 333,
+            "fingerprint": "401e233fe9a67867",
+            "first_us": 38.4,
+            "median_us": 8.460947546531303,
+            "query": "parent:D:\\bench\\project0500 ext:rs"
+          },
+          {
+            "count": 500,
+            "fingerprint": "51f0e9153015a5dd",
+            "first_us": 13.7,
+            "median_us": 6.949861033907726,
+            "query": "parent:D:\\bench\\project0500 size:>1kb type:file !hidden:true"
+          },
+          {
+            "count": 1000,
+            "fingerprint": "a90acad5736529cd",
+            "first_us": 31.8,
+            "median_us": 28.186583990980836,
+            "query": "parent:D:\\bench\\project0500 skip:.git,node_modules"
+          },
+          {
+            "count": 333,
+            "fingerprint": "401e233fe9a67867",
+            "first_us": 222.5,
+            "median_us": 101.90853658536585,
+            "query": "parent:D:\\bench\\project0500 regex:.*\\.rs$"
+          },
+          {
+            "count": 1,
+            "fingerprint": "84becc76a936acc5",
+            "first_us": 40.1,
+            "median_us": 19.38015503875969,
+            "query": "file0500000 type:file !hidden:true"
+          },
+          {
+            "count": 332992,
+            "fingerprint": "a1cb6a1bb711f811",
+            "first_us": 21281.7,
+            "median_us": 21508.65,
+            "query": "ext:rs size:>1kb skip:node_modules,.git"
+          },
+          {
+            "count": 333334,
+            "fingerprint": "9192d92e7d9da44b",
+            "first_us": 4375.3,
+            "median_us": 4452.833333333333,
+            "query": "ext:rs"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 979.0,
+            "median_us": 800.63125,
+            "query": "type:file"
+          },
+          {
+            "count": 0,
+            "fingerprint": "cbf29ce484222325",
+            "first_us": 6.1,
+            "median_us": 0.20139201044007832,
+            "query": "size:>1mb"
+          },
+          {
+            "count": 1,
+            "fingerprint": "84becc76a936acc5",
+            "first_us": 33.1,
+            "median_us": 19.683792289535802,
+            "query": "file0500000"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 20277.5,
+            "median_us": 18123.7,
+            "query": "f?l*"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 25556.8,
+            "median_us": 25900.6,
+            "query": "bench\\project"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 1120.2,
+            "median_us": 1345.3684210526317,
+            "query": ""
+          }
+        ],
+        "sorts": [
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 66212.5,
+            "median_us": 65837.40000000001,
+            "sort": "name"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 49282.3,
+            "median_us": 47756.7,
+            "sort": "name"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 517.6,
+            "median_us": 515.9979591836735,
+            "sort": "path"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 491.29999999999995,
+            "median_us": 506.66,
+            "sort": "path"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 487.9,
+            "median_us": 531.5163265306122,
+            "sort": "size"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 491.29999999999995,
+            "median_us": 539.5829787234043,
+            "sort": "size"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 24279.100000000002,
+            "median_us": 23172.2,
+            "sort": "allocated"
+          },
+          {
+            "desc": true,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 23337.0,
+            "median_us": 25281.850000000002,
+            "sort": "allocated"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 544.1,
+            "median_us": 505.38399999999996,
+            "sort": "mtime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 1194.0,
+            "median_us": 498.51960784313724,
+            "sort": "mtime"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 488.59999999999997,
+            "median_us": 507.458,
+            "sort": "ctime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "427e3d554914b5c3",
+            "first_us": 496.9,
+            "median_us": 504.59799999999996,
+            "sort": "ctime"
+          }
+        ]
+      },
+      "after": {
+        "entries": 1000000,
+        "queries": [
+          {
+            "count": 333,
+            "fingerprint": "401e233fe9a67867",
+            "first_us": 35.3,
+            "median_us": 8.545386192754613,
+            "query": "parent:D:\\bench\\project0500 ext:rs"
+          },
+          {
+            "count": 500,
+            "fingerprint": "51f0e9153015a5dd",
+            "first_us": 15.1,
+            "median_us": 6.9474298416226725,
+            "query": "parent:D:\\bench\\project0500 size:>1kb type:file !hidden:true"
+          },
+          {
+            "count": 1000,
+            "fingerprint": "a90acad5736529cd",
+            "first_us": 64.1,
+            "median_us": 25.885507246376815,
+            "query": "parent:D:\\bench\\project0500 skip:.git,node_modules"
+          },
+          {
+            "count": 333,
+            "fingerprint": "401e233fe9a67867",
+            "first_us": 200.9,
+            "median_us": 131.98631578947368,
+            "query": "parent:D:\\bench\\project0500 regex:.*\\.rs$"
+          },
+          {
+            "count": 1,
+            "fingerprint": "84becc76a936acc5",
+            "first_us": 45.7,
+            "median_us": 23.72552182163188,
+            "query": "file0500000 type:file !hidden:true"
+          },
+          {
+            "count": 332992,
+            "fingerprint": "a1cb6a1bb711f811",
+            "first_us": 21150.2,
+            "median_us": 21693.75,
+            "query": "ext:rs size:>1kb skip:node_modules,.git"
+          },
+          {
+            "count": 333334,
+            "fingerprint": "9192d92e7d9da44b",
+            "first_us": 4423.0,
+            "median_us": 4483.150000000001,
+            "query": "ext:rs"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 873.3000000000001,
+            "median_us": 829.6032258064516,
+            "query": "type:file"
+          },
+          {
+            "count": 0,
+            "fingerprint": "cbf29ce484222325",
+            "first_us": 5.6,
+            "median_us": 0.1974294784723758,
+            "query": "size:>1mb"
+          },
+          {
+            "count": 1,
+            "fingerprint": "84becc76a936acc5",
+            "first_us": 51.7,
+            "median_us": 24.02036503362152,
+            "query": "file0500000"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 2141.3,
+            "median_us": 2510.82,
+            "query": "f?l*"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 20633.6,
+            "median_us": 19815.65,
+            "query": "bench\\project"
+          },
+          {
+            "count": 1000000,
+            "fingerprint": "0a6c5f30961561a5",
+            "first_us": 1138.9,
+            "median_us": 1223.9619047619049,
+            "query": ""
+          }
+        ],
+        "sorts": [
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 9524.1,
+            "median_us": 101.19193548387096,
+            "sort": "name"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 100.2,
+            "median_us": 101.37935222672066,
+            "sort": "name"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 100.8,
+            "median_us": 102.26653061224489,
+            "sort": "path"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 112.30000000000001,
+            "median_us": 101.38744939271255,
+            "sort": "path"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 101.60000000000001,
+            "median_us": 98.84822134387352,
+            "sort": "size"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 120.7,
+            "median_us": 99.87968127490039,
+            "sort": "size"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 12102.099999999999,
+            "median_us": 12015.133333333333,
+            "sort": "allocated"
+          },
+          {
+            "desc": true,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 12304.7,
+            "median_us": 12042.933333333334,
+            "sort": "allocated"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 203.7,
+            "median_us": 100.25,
+            "sort": "mtime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "123b2b1a18659283",
+            "first_us": 139.5,
+            "median_us": 98.9592885375494,
+            "sort": "mtime"
+          },
+          {
+            "desc": false,
+            "fingerprint": "baf17ef39a03c847",
+            "first_us": 99.0,
+            "median_us": 99.62908366533864,
+            "sort": "ctime"
+          },
+          {
+            "desc": true,
+            "fingerprint": "427e3d554914b5c3",
+            "first_us": 122.3,
+            "median_us": 102.20653061224489,
+            "sort": "ctime"
+          }
+        ]
+      }
+    }
+  }
+}

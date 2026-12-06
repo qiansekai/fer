@@ -90,9 +90,12 @@ fn main() -> anyhow::Result<()> {
     let mut results = Vec::new();
     for raw in queries {
         let query = Query::parse(raw)?;
+        let first = Instant::now();
         let ids = mem.search(&query);
+        let first_us = first.elapsed().as_secs_f64() * 1e6;
         results.push(serde_json::json!({
             "query": raw, "count": ids.len(),
+            "first_us": first_us,
             "fingerprint": format!("{:016x}", fingerprint(ids.iter().flat_map(|id| id.to_le_bytes()))),
             "median_us": measure(|| mem.search(black_box(&query)))
         }));
@@ -108,9 +111,12 @@ fn main() -> anyhow::Result<()> {
         SortKey::Ctime,
     ] {
         for desc in [false, true] {
+            let first = Instant::now();
             let hits = mem.hits_sorted(&ids, 100, key, desc);
+            let first_us = first.elapsed().as_secs_f64() * 1e6;
             sorts.push(serde_json::json!({
                 "sort": key.as_str(), "desc": desc,
+                "first_us": first_us,
                 "fingerprint": format!("{:016x}", fingerprint(serde_json::to_vec(&hits)?)),
                 "median_us": measure(|| mem.hits_sorted(black_box(&ids), 100, key, desc))
             }));

@@ -337,7 +337,7 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 
 | 测试二进制 | 用例 | 默认行为 |
 |---|---:|---|
-| `src/lib.rs` 单元 | 179 | 全跑 |
+| `src/lib.rs` 单元 | 184 | 全跑 |
 | `src/bin/fer-gui` 单元 | 127 | 123 跑 / 4 ignored（窗口相关） |
 | `tests/integration.rs` | 1 | 跑 |
 | `tests/query_state.rs` | 26 | 跑 |
@@ -345,7 +345,7 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 | `tests/api_contract.rs` | 4 | 全 ignored（需 serve 实例） |
 | `tests/live_volume.rs` | 3 | 全 ignored（需管理员） |
 
-2026-12-06 实测：`cargo test --features gui` = **329 passed / 0 failed / 16 ignored**。
+2026-12-06 实测：`cargo test --features gui` = **334 passed / 0 failed / 16 ignored**。
 另对独立 serve 实例运行 `live_serve` / `api_contract`，9 项通过。
 
 真实卷测试断言：MFT 扫描 >10 万文件、`hosts` 命中、**硬链接别名 System32\ntdll.dll 命中**、
@@ -354,9 +354,14 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 ## 实测性能（本机 6 卷 · 全盘 416.8 万条 · dump v3 · 2026-09 基准）
 
 2026-12 的查询优化与同快照对照见 [查询性能记录](docs/search-performance.md)。
+继续优化通配符、名称与分配空间排序的首查及热态数据见 [第二轮记录](docs/search-performance-round2.md)。
 组合查询先用现有排序索引或 trigram posting 估计候选数量，小集合只检查剩余条件；
 宽泛查询继续使用并行整库求值。路径、大小、修改时间、创建时间的 top-N 优先读取已有
 排序索引，完整处理同值项后再截页；候选稀疏或同值项过多时使用线性选择。
+名称排序复用 `by_name`，首次记录 Unicode 小写顺序与显示顺序不同的条目，后续合并这些例外项。
+小页排序也可使用保存键前缀的有界堆，只维护一页候选；更新过密时回退到线性选择。
+`a?c*` 这类三字节片段会直接匹配 trigram 表并合并 posting；更长模式还会验证完整匹配，
+其预筛候选过多时沿用 arena 扫描。
 格式仍为 FERIDX01 v6，兼容 v3/v4/v5，无需重建索引。
 
 可重复基准入口为 `examples/search_bench.rs`：
@@ -366,7 +371,7 @@ cargo run --release --example search_bench                         # 确定性�
 cargo run --release --example search_bench -- <snapshot.feridx>    # 固定真实快照
 ```
 
-输出包含每组查询的计数、全部结果 ID 的指纹、排序页指纹，以及 9 组采样的耗时中位数。
+输出包含每组查询的计数、全部结果 ID 的指纹、排序页指纹、首次调用耗时，以及 9 组采样的耗时中位数。
 快照模式的目录查询使用本仓库路径；其它机器可按实际路径调整。计时只覆盖热态引擎调用，
 不包括索引加载、HTTP 往返或 CLI 进程启动。
 
