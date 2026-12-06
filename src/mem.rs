@@ -926,6 +926,31 @@ impl MemIndex {
         })
     }
 
+    /// Size of the sorted prefix range before component-boundary filtering.
+    /// It is a cheap estimate for choosing sparse IDs versus a dense bitmap.
+    pub(crate) fn subtree_path_candidate_count(&self, prefix_lc: &[u8]) -> usize {
+        let prefix_lc = trim_seps(prefix_lc);
+        if prefix_lc.is_empty() {
+            0
+        } else {
+            self.path_prefix_indexes(prefix_lc).len()
+        }
+    }
+
+    /// Select files in a boundary-aware subtree without materializing or
+    /// sorting its entry IDs. Returns the raw subtree entry count as well.
+    pub(crate) fn subtree_file_bitmap(&self, prefix_lc: &[u8]) -> (u64, Bitset) {
+        let mut files = Bitset::new(self.id_cap());
+        let mut entries = 0;
+        for id in self.subtree_path_order(prefix_lc) {
+            entries += 1;
+            if self.entries[id as usize].is_dir == 0 {
+                files.set(id);
+            }
+        }
+        (entries, files)
+    }
+
     /// Keep the first file ID per nonzero FRN within ascending unique subtree
     /// ID list. Broad requests merge against by_frn using a compact bitmap;
     /// small subtrees hash only their own FRNs. Missing FRNs stay distinct.
@@ -965,6 +990,36 @@ impl MemIndex {
             }
         }
         ids.retain(|&id| selected.test(id));
+    }
+
+    /// Keep the first selected file ID per FRN in a subtree bitmap.
+    pub(crate) fn dedup_file_bitmap(&self, selected: &mut Bitset) {
+        let tagged_frns = self
+            .by_frn
+            .last()
+            .is_some_and(|&id| self.entries[id as usize].frn >> 63 != 0);
+        if tagged_frns || selected.ones() < (self.len() / 8).max(4096) as u64 {
+            let mut seen = std::collections::HashSet::new();
+            for id in selected.to_vec() {
+                let frn = self.entries[id as usize].frn;
+                if frn != 0 && !seen.insert(frn | (1 << 63)) {
+                    selected.clear(id);
+                }
+            }
+            return;
+        }
+        let mut previous = 0;
+        for &id in self.by_frn.slice() {
+            let frn = self.entries[id as usize].frn;
+            if frn == 0 || !selected.test(id) {
+                continue;
+            }
+            if frn == previous {
+                selected.clear(id);
+            } else {
+                previous = frn;
+            }
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -2600,6 +2655,10 @@ impl Bitset {
         self.words[w] & (1u64 << (id & 63)) != 0
     }
 
+    pub(crate) fn ones(&self) -> u64 {
+        self.ones
+    }
+
     fn and_with(&mut self, other: &Bitset) {
         debug_assert_eq!(self.cap, other.cap);
         let mut ones = 0u64;
@@ -4043,8 +4102,18 @@ mod tests {
                         seen.insert(key)
                     })
                     .collect();
+                let mut selected = Bitset::new(mem.len() as u32);
+                for &id in &ids {
+                    selected.set(id);
+                }
                 mem.dedup_file_ids(&mut ids);
                 assert_eq!(ids, expected, "start={start}, stride={stride}");
+                mem.dedup_file_bitmap(&mut selected);
+                assert_eq!(
+                    selected.to_vec(),
+                    expected,
+                    "bitmap start={start}, stride={stride}"
+                );
             }
         };
         let mem = b.finish();
@@ -4065,8 +4134,15 @@ mod tests {
             );
         }
         let mut ids = vec![0, 1, 2, 3, 4];
-        tagged.finish().dedup_file_ids(&mut ids);
+        let tagged = tagged.finish();
+        tagged.dedup_file_ids(&mut ids);
         assert_eq!(ids, vec![0, 2, 3, 4]);
+        let mut selected = Bitset::new(tagged.len() as u32);
+        for id in 0..tagged.len() as u32 {
+            selected.set(id);
+        }
+        tagged.dedup_file_bitmap(&mut selected);
+        assert_eq!(selected.to_vec(), vec![0, 2, 3, 4]);
     }
 
     #[test]

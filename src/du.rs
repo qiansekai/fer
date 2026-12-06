@@ -76,10 +76,18 @@ pub fn scan(
     let root_lc = fold_lower(norm);
     let root_bytes = root_lc.as_bytes();
 
-    let mut files = mem.subtree_ids(root_bytes);
-    let entries = files.len() as u64;
-    files.retain(|&id| !mem.meta_at(id as usize).is_dir);
-    mem.dedup_file_ids(&mut files);
+    let (entries, files) =
+        if mem.subtree_path_candidate_count(root_bytes) >= (mem.len() / 8).max(4096) {
+            let (entries, mut files) = mem.subtree_file_bitmap(root_bytes);
+            mem.dedup_file_bitmap(&mut files);
+            (entries, FileSelection::Dense(files))
+        } else {
+            let mut files = mem.subtree_ids(root_bytes);
+            let entries = files.len() as u64;
+            files.retain(|&id| !mem.meta_at(id as usize).is_dir);
+            mem.dedup_file_ids(&mut files);
+            (entries, FileSelection::Sparse(files))
+        };
     let file_count = files.len() as u64;
     let aggregate = aggregate_paths(mem, root_bytes, &files, max_depth);
     // Preserve the public flag's pre-depth-filter meaning.
@@ -118,12 +126,32 @@ struct PathAggregate {
     children: Vec<DuEntry>,
 }
 
+enum FileSelection {
+    Sparse(Vec<u32>),
+    Dense(Bitset),
+}
+
+impl FileSelection {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sparse(ids) => ids.len(),
+            Self::Dense(bits) => bits.ones() as usize,
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self {
+            Self::Sparse(ids) => ids.binary_search(&id).is_ok(),
+            Self::Dense(bits) => bits.test(id),
+        }
+    }
+}
+
 struct PathTraversal<'a> {
     mem: &'a MemIndex,
     root_bytes: &'a [u8],
     max_depth: Option<usize>,
-    files: &'a [u32],
-    selected: Option<Bitset>,
+    files: &'a FileSelection,
     stack: Vec<Directory<'a>>,
     aggregate: PathAggregate,
 }
@@ -132,24 +160,14 @@ impl<'a> PathTraversal<'a> {
     fn new(
         mem: &'a MemIndex,
         root_bytes: &'a [u8],
-        files: &'a [u32],
+        files: &'a FileSelection,
         max_depth: Option<usize>,
     ) -> Self {
-        // Keep bitmap storage bounded by the selected subtree's size. Small
-        // ranges in a large index use binary search in their own ID list.
-        let selected = (files.len() >= (mem.len() / 64).max(4096)).then(|| {
-            let mut bits = Bitset::new(mem.len() as u32);
-            for &id in files {
-                bits.set(id);
-            }
-            bits
-        });
         Self {
             mem,
             root_bytes,
             max_depth,
             files,
-            selected,
             stack: Vec::new(),
             aggregate: PathAggregate::default(),
         }
@@ -215,10 +233,7 @@ impl<'a> PathTraversal<'a> {
     }
 
     fn is_selected(&self, id: u32) -> bool {
-        self.selected.as_ref().map_or_else(
-            || self.files.binary_search(&id).is_ok(),
-            |bits| bits.test(id),
-        )
+        self.files.contains(id)
     }
 
     fn finish_directory(&mut self) {
@@ -242,7 +257,7 @@ impl<'a> PathTraversal<'a> {
 fn aggregate_paths(
     mem: &MemIndex,
     root_bytes: &[u8],
-    files: &[u32],
+    files: &FileSelection,
     max_depth: Option<usize>,
 ) -> PathAggregate {
     let mut traversal = PathTraversal::new(mem, root_bytes, files, max_depth);
@@ -732,6 +747,26 @@ mod tests {
             serde_json::to_value(report).unwrap(),
             serde_json::to_value(mapped).unwrap()
         );
+    }
+
+    #[test]
+    fn prefix_collisions_use_sparse_frn_dedup_for_small_matches() {
+        let mut b = MemBuilder::default();
+        b.push(r"D:\root", dir());
+        b.push(r"D:\root\dir", dir());
+        for i in 0..12_000 {
+            let root = if i < 3 { r"D:\root" } else { r"D:\rooted" };
+            b.push(
+                &format!(r"{root}\dir\file{i}"),
+                file_alloc(10 + i as u64, i as u64 % 5_000, 2 + i as u64),
+            );
+        }
+        let report = scan(&b.finish(), r"D:\root", None, 20, false).unwrap();
+        assert_eq!((report.entries, report.files), (5, 3));
+        assert_eq!(report.total_bytes, 33);
+        assert_eq!(report.total_allocated, 3);
+        assert_eq!(report.children[0].path, r"D:\root\dir");
+        assert_eq!(report.children[0].files, 3);
     }
 
     #[test]
