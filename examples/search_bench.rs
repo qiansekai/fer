@@ -68,6 +68,12 @@ fn main() -> anyhow::Result<()> {
             "readme",
             "a?c*",
             r"kita\coding",
+            r"Coding\fer",
+            r"Kita-Tools\DevEnv",
+            r"node_modules\",
+            r"src\mem.rs",
+            r"missing\not-found",
+            r"工具\",
             "",
         ]
     } else {
@@ -84,6 +90,7 @@ fn main() -> anyhow::Result<()> {
             "file0500000",
             "f?l*",
             r"bench\project",
+            r"project0500\file",
             "",
         ]
     };
@@ -122,10 +129,23 @@ fn main() -> anyhow::Result<()> {
             }));
         }
     }
+    let mut disk_usage = Vec::new();
+    if dump.is_some() {
+        for root in [r"D:\Kita-Tools\Coding\fer", r"D:\Kita-Tools\Coding", r"D:\"] {
+            let first = Instant::now();
+            let report = file_engine_rust::du::scan(&mem, root, Some(1), 20, false)?;
+            let first_us = first.elapsed().as_secs_f64() * 1e6;
+            disk_usage.push(serde_json::json!({
+                "root":root, "first_us":first_us,
+                "fingerprint": format!("{:016x}", fingerprint(serde_json::to_vec(&report)?)),
+                "median_us":measure(|| file_engine_rust::du::scan(&mem,root,Some(1),20,false).unwrap())
+            }));
+        }
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "entries": mem.len(), "queries": results, "sorts": sorts
+            "entries": mem.len(), "queries": results, "sorts": sorts, "du":disk_usage
         }))?
     );
     Ok(())

@@ -355,6 +355,7 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 
 2026-12 的查询优化与同快照对照见 [查询性能记录](docs/search-performance.md)。
 继续优化通配符、名称与分配空间排序的首查及热态数据见 [第二轮记录](docs/search-performance-round2.md)。
+路径搜索的 SIMD 预筛与目录统计的逐层汇总见 [第三轮记录](docs/search-performance-round3.md)。
 组合查询先用现有排序索引或 trigram posting 估计候选数量，小集合只检查剩余条件；
 宽泛查询继续使用并行整库求值。路径、大小、修改时间、创建时间的 top-N 优先读取已有
 排序索引，完整处理同值项后再截页；候选稀疏或同值项过多时使用线性选择。

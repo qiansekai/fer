@@ -1697,11 +1697,9 @@ impl MemIndex {
     }
 
     /// Whole-arena CI seed scan over the path arena returning entry INDICES:
-    /// one SIMD pass via `memchr2` over both case variants of the folded
-    /// first byte (plain `memchr` for non-letters), folded-tail verification
-    /// per candidate, and the same boundary mapping plus entry-end jumps as
-    /// `scan_name_hits`. Shared by the path-substring term and the glob
-    /// prefilter.
+    /// a SIMD byte-pair prefilter followed by full folded verification, with
+    /// the same boundary mapping and entry-end jumps as `scan_name_hits`.
+    /// Shared by path-substring terms and the glob prefilter.
     fn scan_paths_hits(&self, needle: &[u8]) -> Vec<u32> {
         self.scan_paths_hits_bounded(needle, false)
     }
@@ -1718,24 +1716,29 @@ impl MemIndex {
             return out;
         }
         let offs = self.path_offs.slice();
-        let f = fold(needle[0]);
-        let alt = if f.is_ascii_lowercase() {
-            Some(f - 32)
-        } else {
-            None
-        };
+        let exact = (!needle.iter().any(u8::is_ascii_alphabetic))
+            .then(|| memchr::memmem::Finder::new(needle));
         let mut from = 0usize;
         let mut e_idx = 0usize;
+        let mut probes = 0;
+        let mut dense = false;
         loop {
             if from >= arena.len() {
                 break;
             }
-            let rel = match alt {
-                Some(a) => memchr::memchr2(f, a, &arena[from..]),
-                None => memchr::memchr(f, &arena[from..]),
+            let rel = match &exact {
+                Some(finder) => finder.find(&arena[from..]),
+                None if dense => ci_first_byte(&arena[from..], needle[0]),
+                None => ci_literal_candidate(&arena[from..], needle),
             };
             let Some(rel) = rel else { break };
             let abs = from + rel;
+            // Dense starts leave too few bytes between calls to amortize
+            // the two-load filter setup. Sample once and use memchr there.
+            if probes < 32 {
+                probes += 1;
+                dense = probes == 32 && abs < 32 * 64;
+            }
             while e_idx + 1 < n && offs[e_idx + 1] as usize <= abs {
                 e_idx += 1;
             }
@@ -1757,7 +1760,7 @@ impl MemIndex {
 
     /// Whole-arena seed scan (entry indices) over the name or path arena,
     /// depending on `use_names`; names are pre-lowercased (plain memmem),
-    /// paths keep original case (folded-first-byte memchr2 + tail check).
+    /// paths keep original case (ASCII-CI byte-pair prefilter + tail check).
     fn scan_arena_hits(&self, seed: &[u8], use_names: bool) -> Vec<u32> {
         if use_names {
             self.scan_name_hits(seed)
@@ -2335,14 +2338,9 @@ fn path_contains(path: &[u8], needle: &[u8], boundary: bool) -> bool {
     if needle.is_empty() {
         return true;
     }
-    let first = fold(needle[0]);
     let mut from = 0;
     while from < path.len() {
-        let rel = if first.is_ascii_lowercase() {
-            memchr::memchr2(first, first - 32, &path[from..])
-        } else {
-            memchr::memchr(first, &path[from..])
-        };
+        let rel = ci_literal_candidate(&path[from..], needle);
         let Some(rel) = rel else { break };
         let pos = from + rel;
         if pos + needle.len() <= path.len()
@@ -2354,6 +2352,70 @@ fn path_contains(path: &[u8], needle: &[u8], boundary: bool) -> bool {
         from = pos + 1;
     }
     false
+}
+
+/// Find a possible literal start. The caller verifies the complete needle.
+/// Only ASCII letters are folded; punctuation and UTF-8 bytes compare raw.
+fn ci_literal_candidate(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let starts = hay.len().checked_sub(needle.len())? + 1;
+    #[cfg(target_arch = "x86_64")]
+    if needle.len() > 1 && starts >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime feature detection above, nonempty needle fitting
+        // inside hay. The AVX2 function bounds both loads by `starts`.
+        return unsafe { ci_literal_candidate_avx2(hay, needle) };
+    }
+    ci_first_byte(&hay[..starts], needle[0])
+}
+
+#[inline]
+fn ci_first_byte(hay: &[u8], byte: u8) -> Option<usize> {
+    let first = fold(byte);
+    if first.is_ascii_lowercase() {
+        memchr::memchr2(first, first - 32, hay)
+    } else {
+        memchr::memchr(first, hay)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ci_literal_candidate_avx2(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let last = needle.len() - 1;
+    let starts = hay.len() - last;
+    let first_byte = fold(needle[0]);
+    let last_byte = fold(needle[last]);
+    let first_mask = _mm256_set1_epi8(if first_byte.is_ascii_lowercase() {
+        32
+    } else {
+        0
+    });
+    let last_mask = _mm256_set1_epi8(if last_byte.is_ascii_lowercase() {
+        32
+    } else {
+        0
+    });
+    let first_key = _mm256_set1_epi8(first_byte as i8);
+    let last_key = _mm256_set1_epi8(last_byte as i8);
+    let mut from = 0;
+    while starts - from >= 32 {
+        // SAFETY: from + 32 <= starts <= hay.len(), and the second load
+        // ends at from + last + 32 <= starts + last == hay.len().
+        let (head, tail) = unsafe {
+            (
+                _mm256_loadu_si256(hay.as_ptr().add(from).cast()),
+                _mm256_loadu_si256(hay.as_ptr().add(from + last).cast()),
+            )
+        };
+        let head = _mm256_cmpeq_epi8(_mm256_or_si256(head, first_mask), first_key);
+        let tail = _mm256_cmpeq_epi8(_mm256_or_si256(tail, last_mask), last_key);
+        let mask = _mm256_movemask_epi8(_mm256_and_si256(head, tail)) as u32;
+        if mask != 0 {
+            return Some(from + mask.trailing_zeros() as usize);
+        }
+        from += 32;
+    }
+    ci_first_byte(&hay[from..starts], first_byte).map(|pos| from + pos)
 }
 
 /// Folded comparison of `hay[pos..pos+len]` against the (lowercased) needle.
@@ -3900,6 +3962,116 @@ mod tests {
         // full-path substring form carries a separator:
         let q = Query::parse(r"d:\other").unwrap();
         assert_eq!(mem.search(&q), vec![1, 2]);
+    }
+
+    #[test]
+    fn path_literal_prefilter_vector_edges_and_raw_bytes() {
+        for byte in 0_u8..=255 {
+            let needle = [
+                byte.to_ascii_lowercase(),
+                0,
+                byte.wrapping_add(1).to_ascii_lowercase(),
+            ];
+            for offset in [0, 1, 15, 16, 31, 32, 33, 63, 64, 65] {
+                for padding in [0, 1, 31, 32, 33] {
+                    let mut hay = vec![b'#'; offset + needle.len() + padding];
+                    hay[offset..offset + needle.len()].copy_from_slice(&needle);
+                    hay[offset] = hay[offset].to_ascii_uppercase();
+                    assert!(
+                        path_contains(&hay, &needle, false),
+                        "byte={byte}, offset={offset}, padding={padding}"
+                    );
+                    // A two-probe hit is not enough: the middle byte differs.
+                    hay[offset + 1] = 1;
+                    assert!(!path_contains(&hay, &needle, false));
+                }
+            }
+        }
+        for len in [1, 2, 17, 31, 32, 33, 65, 129] {
+            let needle = vec![b'a'; len];
+            for hay_len in 0..len + 65 {
+                let hay = vec![b'A'; hay_len];
+                assert_eq!(path_contains(&hay, &needle, false), hay_len >= len);
+            }
+        }
+    }
+
+    #[test]
+    fn path_arena_literal_matches_independent_byte_oracle() {
+        let mut b = MemBuilder::default();
+        let meta = EntryMeta::default();
+        for path in [
+            "xab",
+            "bbc",
+            "aa",
+            "a/b",
+            "aa/a",
+            "D:\\a.b\\[x]",
+            "D:\\工具\\KΣ",
+            "d:/工具/kσ",
+            "",
+        ] {
+            b.push(path, meta);
+        }
+        // Exercise the dense-candidate switch, then continue across sparse
+        // paths so switching strategy cannot change ordering or membership.
+        for i in 0..128 {
+            b.push(&format!(r"D:\ab\q{i}"), meta);
+        }
+        let mut state = 43_u64;
+        for _ in 0..80 {
+            let mut path = String::new();
+            for _ in 0..50 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                path.push(b"abAB\\/012.[]"[(state >> 32) as usize % 12] as char);
+            }
+            b.push(&path, meta);
+        }
+        let mem = b.finish();
+        let mut needles: Vec<Vec<u8>> = [
+            "ab", "bb", "aaa", "a", "a/b", ".b", "[x]", "工具", "K", "Σ", "σ", "\\", "/", "\0",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        for i in 0..mem.len() {
+            let raw = mem.path_bytes(i);
+            if raw.len() >= 7 {
+                needles.push(raw[2..7].to_ascii_lowercase());
+            }
+        }
+        let check = |index: &MemIndex| {
+            for needle in &needles {
+                for boundary in [false, true] {
+                    let expected: Vec<_> = (0..index.len())
+                        .filter(|&i| {
+                            let path = index.path_bytes(i);
+                            path.windows(needle.len()).enumerate().any(|(pos, bytes)| {
+                                bytes.eq_ignore_ascii_case(needle)
+                                    && (!boundary
+                                        || ((pos == 0 || matches!(path[pos - 1], b'\\' | b'/'))
+                                            && (pos + needle.len() == path.len()
+                                                || matches!(
+                                                    path[pos + needle.len()],
+                                                    b'\\' | b'/'
+                                                ))))
+                            })
+                        })
+                        .map(|i| i as u32)
+                        .collect();
+                    assert_eq!(
+                        index.scan_paths_hits_bounded(needle, boundary),
+                        expected,
+                        "needle={needle:?}, boundary={boundary}"
+                    );
+                }
+            }
+        };
+        check(&mem);
+        let tmp = tempfile::tempdir().unwrap();
+        let dump = tmp.path().join("paths.feridx");
+        mem.save(&dump).unwrap();
+        check(&MemIndex::load_dump(&dump).unwrap());
     }
 
     #[test]
