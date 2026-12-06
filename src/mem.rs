@@ -903,23 +903,68 @@ impl MemIndex {
     /// dump ids. The monitor expresses its pending retirement set in indexes
     /// ([`crate::monitor`]'s `Pending::removed`). Both are dense today.
     pub fn subtree_indexes(&self, prefix_lc: &[u8]) -> Vec<u32> {
-        let prefix_lc = trim_seps(prefix_lc);
-        if prefix_lc.is_empty() {
-            return Vec::new();
-        }
-        let mut out: Vec<u32> = self
-            .path_prefix_indexes(prefix_lc)
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let p = path_of(&self.entries, &self.paths, i);
-                p.len() == prefix_lc.len()
-                    || p[prefix_lc.len()] == b'\\'
-                    || p[prefix_lc.len()] == b'/'
-            })
-            .collect();
+        let mut out: Vec<_> = self.subtree_path_order(prefix_lc).collect();
         out.sort_unstable();
         out
+    }
+
+    /// Boundary-aware subtree in ASCII-CI path order. Borrow the existing
+    /// permutation so directory aggregation can traverse without sorting.
+    pub(crate) fn subtree_path_order<'a>(
+        &'a self,
+        prefix_lc: &'a [u8],
+    ) -> impl Iterator<Item = u32> + 'a {
+        let prefix_lc = trim_seps(prefix_lc);
+        let range = if prefix_lc.is_empty() {
+            &[][..]
+        } else {
+            self.path_prefix_indexes(prefix_lc)
+        };
+        range.iter().copied().filter(move |&i| {
+            let p = path_of(&self.entries, &self.paths, i);
+            p.len() == prefix_lc.len() || p[prefix_lc.len()] == b'\\' || p[prefix_lc.len()] == b'/'
+        })
+    }
+
+    /// Keep the first file ID per nonzero FRN within ascending unique subtree
+    /// ID list. Broad requests merge against by_frn using a compact bitmap;
+    /// small subtrees hash only their own FRNs. Missing FRNs stay distinct.
+    pub(crate) fn dedup_file_ids(&self, ids: &mut Vec<u32>) {
+        let max_frn = self
+            .by_frn
+            .last()
+            .map_or(0, |&id| self.entries[id as usize].frn);
+        if max_frn == 0 {
+            return;
+        }
+        // NTFS record numbers use 48 bits. Preserve the old top-bit-tagged
+        // key semantics even for synthetic indexes carrying larger values.
+        let tagged_frns = max_frn >> 63 != 0;
+        if ids.len() < (self.len() / 8).max(4096) || tagged_frns {
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|&id| {
+                let frn = self.entries[id as usize].frn;
+                frn == 0 || seen.insert(frn | (1 << 63))
+            });
+            return;
+        }
+        let mut selected = Bitset::new(self.id_cap());
+        for &id in ids.iter() {
+            selected.set(id);
+        }
+        let mut previous = 0;
+        for &id in self.by_frn.slice() {
+            let frn = self.entries[id as usize].frn;
+            if frn == 0 || !selected.test(id) {
+                continue;
+            }
+            if frn == previous {
+                selected.clear(id);
+            } else {
+                previous = frn;
+            }
+        }
+        ids.retain(|&id| selected.test(id));
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -2498,7 +2543,7 @@ impl IdSet<'_> {
 /// Dense bitmap over entry ids — 512KB per 4.17M entries. High-cardinality
 /// intermediates live as bitmaps: O(1) set/test, cheap invert/AND/NOT, and
 /// materialization allocates only the survivors.
-struct Bitset {
+pub(crate) struct Bitset {
     words: Vec<u64>,
     /// Bit capacity (entry count); the tail word is masked beyond this.
     cap: u32,
@@ -2506,7 +2551,7 @@ struct Bitset {
 }
 
 impl Bitset {
-    fn new(cap: u32) -> Self {
+    pub(crate) fn new(cap: u32) -> Self {
         Bitset {
             words: vec![0u64; cap.div_ceil(64) as usize],
             cap,
@@ -2530,7 +2575,7 @@ impl Bitset {
     }
 
     #[inline]
-    fn set(&mut self, id: u32) {
+    pub(crate) fn set(&mut self, id: u32) {
         let w = (id >> 6) as usize;
         let m = 1u64 << (id & 63);
         if self.words[w] & m == 0 {
@@ -2550,7 +2595,7 @@ impl Bitset {
     }
 
     #[inline]
-    fn test(&self, id: u32) -> bool {
+    pub(crate) fn test(&self, id: u32) -> bool {
         let w = (id >> 6) as usize;
         self.words[w] & (1u64 << (id & 63)) != 0
     }
@@ -3371,6 +3416,12 @@ mod tests {
         assert_eq!(mem.find_path_idx(r"d:\pro"), None);
         assert_eq!(mem.find_path_idx(r"d:\proj0"), None);
         assert_eq!(mem.subtree_ids(br"d:\proj"), vec![1, 2]);
+        assert_eq!(
+            mem.subtree_path_order(br"d:\proj\").collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert!(mem.subtree_ids(b"").is_empty());
+        assert!(mem.subtree_ids(br"\/").is_empty());
     }
 
     #[test]
@@ -3962,6 +4013,60 @@ mod tests {
         // full-path substring form carries a separator:
         let q = Query::parse(r"d:\other").unwrap();
         assert_eq!(mem.search(&q), vec![1, 2]);
+    }
+
+    #[test]
+    fn file_id_dedup_matches_tagged_frn_oracle() {
+        let mut b = MemBuilder::default();
+        for i in 0..10_000 {
+            b.push(
+                &format!(r"D:\dedup\file{i}"),
+                EntryMeta {
+                    frn: (i % 17 != 0).then_some(i % 3300 + 1),
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let verify = |mem: &MemIndex| {
+            for (start, stride) in [(0, 1), (800, 1), (17, 2), (9000, 1), (15, 17)] {
+                let mut ids: Vec<_> = (start..mem.len() as u32).step_by(stride).collect();
+                let mut seen = std::collections::HashSet::new();
+                let expected: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let key = mem
+                            .meta_at(id as usize)
+                            .frn
+                            .map(|frn| frn | (1 << 63))
+                            .unwrap_or(id as u64);
+                        seen.insert(key)
+                    })
+                    .collect();
+                mem.dedup_file_ids(&mut ids);
+                assert_eq!(ids, expected, "start={start}, stride={stride}");
+            }
+        };
+        let mem = b.finish();
+        verify(&mem);
+        let tmp = tempfile::tempdir().unwrap();
+        let dump = tmp.path().join("dedup.feridx");
+        mem.save(&dump).unwrap();
+        verify(&MemIndex::load_dump(&dump).unwrap());
+
+        let mut tagged = MemBuilder::default();
+        for frn in [1, 1 << 63 | 1, 0, 0, 2] {
+            tagged.push(
+                &format!(r"D:\tagged\{frn}"),
+                EntryMeta {
+                    frn: Some(frn),
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let mut ids = vec![0, 1, 2, 3, 4];
+        tagged.finish().dedup_file_ids(&mut ids);
+        assert_eq!(ids, vec![0, 2, 3, 4]);
     }
 
     #[test]

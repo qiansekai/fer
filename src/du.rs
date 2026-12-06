@@ -11,29 +11,17 @@
 //! * subtree membership is boundary-aware (`d:\proj` never matches
 //!   `d:\proj2`), case-insensitive like the rest of the engine.
 //!
-//! Performance design (whole volume ≈ 3M entries):
-//! * directory lookup is allocation-free: dirs are keyed by an FNV-1a hash
-//!   over ASCII-folded path bytes (hash = prefilter, `ci_eq` = exact verify),
-//!   each file is assigned only to its nearest indexed parent;
-//! * aggregation runs on scoped threads over contiguous, evenly sized file
-//!   chunks and accumulates into dense per-dir atomic counters (one slot per
-//!   directory in the requested subtree): no per-thread maps, no merge phase,
-//!   balanced load even when one top-level directory dominates the volume;
-//! * directory totals then roll up from deepest to shallowest, avoiding
-//!   per-file updates contending on every shared ancestor.
-
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+//! Performance design:
+//! * FRN deduplication reuses the FRN permutation for broad subtrees;
+//! * the path permutation orders a single directory-stack traversal;
+//! * each file credits its nearest indexed ancestor, each directory rolls
+//!   up once, without a global directory lookup table.
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fold_lower;
-use crate::mem::MemIndex;
-
-/// FNV-1a (64-bit) constants.
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+use crate::mem::{Bitset, MemIndex};
 
 /// One directory's aggregated size (descendant of the measured root).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,136 +76,183 @@ pub fn scan(
     let root_lc = fold_lower(norm);
     let root_bytes = root_lc.as_bytes();
 
-    let ids = mem.subtree_ids(root_bytes);
+    let mut files = mem.subtree_ids(root_bytes);
+    let entries = files.len() as u64;
+    files.retain(|&id| !mem.meta_at(id as usize).is_dir);
+    mem.dedup_file_ids(&mut files);
+    let file_count = files.len() as u64;
+    let aggregate = aggregate_paths(mem, root_bytes, &files, max_depth);
+    // Preserve the public flag's pre-depth-filter meaning.
+    let truncated = aggregate.populated_dirs > top;
+    let children = rank_children(aggregate.children, top, by_allocated);
 
-    // --- Pass A: FRN dedup + directory index. ---
-    let mut seen: HashSet<u64> = HashSet::with_capacity(ids.len());
-    // Directory ids are global entry ids and can be sparse within a subtree.
-    // Keep a compact slot-to-id map so the counters below scale with the
-    // queried subtree rather than the largest matching global id.
-    let mut dir_ids: Vec<u32> = Vec::new();
-    let mut dir_hash: HashMap<u64, Vec<u32>> = HashMap::new();
-    let mut uniq: Vec<(u32, u64, u64)> = Vec::new();
-    let mut total: u64 = 0;
-    let mut total_allocated: u64 = 0;
-    let mut files: u64 = 0;
-    let mut dirs_seen: u64 = 0;
-    let mut root_present = false;
+    Ok(DuReport {
+        root: norm.to_string(),
+        total_bytes: aggregate.total,
+        total_allocated: aggregate.total_allocated,
+        files: file_count,
+        dirs: aggregate.dirs_seen - aggregate.root_present as u64,
+        entries,
+        children,
+        truncated,
+    })
+}
 
-    for &id in &ids {
+#[derive(Default)]
+struct Directory<'a> {
+    id: u32,
+    path: &'a [u8],
+    parent: Option<usize>,
+    size: u64,
+    allocated: u64,
+    files: u64,
+}
+
+#[derive(Default)]
+struct PathAggregate {
+    total: u64,
+    total_allocated: u64,
+    dirs_seen: u64,
+    root_present: bool,
+    populated_dirs: usize,
+    children: Vec<DuEntry>,
+}
+
+struct PathTraversal<'a> {
+    mem: &'a MemIndex,
+    root_bytes: &'a [u8],
+    max_depth: Option<usize>,
+    files: &'a [u32],
+    selected: Option<Bitset>,
+    stack: Vec<Directory<'a>>,
+    aggregate: PathAggregate,
+}
+
+impl<'a> PathTraversal<'a> {
+    fn new(
+        mem: &'a MemIndex,
+        root_bytes: &'a [u8],
+        files: &'a [u32],
+        max_depth: Option<usize>,
+    ) -> Self {
+        // Keep bitmap storage bounded by the selected subtree's size. Small
+        // ranges in a large index use binary search in their own ID list.
+        let selected = (files.len() >= (mem.len() / 64).max(4096)).then(|| {
+            let mut bits = Bitset::new(mem.len() as u32);
+            for &id in files {
+                bits.set(id);
+            }
+            bits
+        });
+        Self {
+            mem,
+            root_bytes,
+            max_depth,
+            files,
+            selected,
+            stack: Vec::new(),
+            aggregate: PathAggregate::default(),
+        }
+    }
+
+    fn visit(&mut self, id: u32) {
+        let mem = self.mem;
+        let raw = mem.path_bytes(id as usize);
+        // Raw-prefix ancestors remain open even across lexical neighbours:
+        // a, a-child, a/child. Component boundaries are checked on credit.
+        while self.stack.last().is_some_and(|dir| {
+            raw.len() < dir.path.len() || !ci_eq(&raw[..dir.path.len()], dir.path)
+        }) {
+            self.finish_directory();
+        }
         let meta = mem.meta_at(id as usize);
         if meta.is_dir {
-            let raw = mem.path_bytes(id as usize);
-            let slot = dir_ids.len() as u32;
-            dir_ids.push(id);
-            dir_hash.entry(ci_fnv(raw)).or_default().push(slot);
-            dirs_seen += 1;
-            root_present |= ci_eq(raw, root_bytes);
-            continue;
+            self.add_directory(id, raw);
+        } else if self.is_selected(id) {
+            self.add_file(meta, raw);
         }
-        // FRN keys get the top bit set; entries without an FRN key on their
-        // entry id (ids < 2^32 < 2^63), so the key spaces never collide.
-        let key = meta.frn.map(|f| f | (1 << 63)).unwrap_or(id as u64);
-        if !seen.insert(key) {
-            continue; // hard-link alias of an already counted file
-        }
-        total = total.saturating_add(meta.size);
-        total_allocated = total_allocated.saturating_add(meta.allocated);
-        files += 1;
-        uniq.push((id, meta.size, meta.allocated));
     }
 
-    // --- Pass B: parallel aggregation into dense per-dir atomic counters. ---
-    // One compact slot per directory in this subtree. Contiguous chunks keep
-    // every thread busy even when one top-level directory dominates the volume.
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16);
-    let dir_sizes: Vec<AtomicU64> = (0..dir_ids.len()).map(|_| AtomicU64::new(0)).collect();
-    let dir_counts: Vec<AtomicU64> = (0..dir_ids.len()).map(|_| AtomicU64::new(0)).collect();
-    let dir_allocs: Vec<AtomicU64> = (0..dir_ids.len()).map(|_| AtomicU64::new(0)).collect();
-    if uniq.len() < 4096 {
-        aggregate(
-            &uniq,
-            &dir_hash,
-            &dir_ids,
-            mem,
-            &dir_sizes,
-            &dir_counts,
-            &dir_allocs,
+    fn add_directory(&mut self, id: u32, raw: &'a [u8]) {
+        self.aggregate.dirs_seen += 1;
+        self.aggregate.root_present |= ci_eq(raw, self.root_bytes);
+        if let Some(dir) = self.stack.last_mut()
+            && ci_eq(dir.path, raw)
+        {
+            // by_path is unstable for equal keys; original lookup used
+            // the first entry ID, including its display casing.
+            dir.id = dir.id.min(id);
+        } else {
+            let parent = self
+                .stack
+                .iter()
+                .rposition(|dir| is_ancestor(dir.path, raw));
+            self.stack.push(Directory {
+                id,
+                path: raw,
+                parent,
+                ..Directory::default()
+            });
+        }
+    }
+
+    fn add_file(&mut self, meta: crate::EntryMeta, raw: &[u8]) {
+        self.aggregate.total = self.aggregate.total.saturating_add(meta.size);
+        self.aggregate.total_allocated = self
+            .aggregate
+            .total_allocated
+            .saturating_add(meta.allocated);
+        if let Some(parent) = self
+            .stack
+            .iter_mut()
+            .rev()
+            .find(|dir| is_ancestor(dir.path, raw))
+        {
+            parent.size = parent.size.wrapping_add(meta.size);
+            parent.allocated = parent.allocated.wrapping_add(meta.allocated);
+            parent.files += 1;
+        }
+    }
+
+    fn is_selected(&self, id: u32) -> bool {
+        self.selected.as_ref().map_or_else(
+            || self.files.binary_search(&id).is_ok(),
+            |bits| bits.test(id),
+        )
+    }
+
+    fn finish_directory(&mut self) {
+        finish_directory(
+            &mut self.stack,
+            self.mem,
+            self.root_bytes.len(),
+            self.max_depth,
+            &mut self.aggregate,
         );
-    } else {
-        let chunk = uniq.len().div_ceil(threads).max(1);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = uniq
-                .chunks(chunk)
-                .map(|c| {
-                    s.spawn(|| {
-                        aggregate(
-                            c,
-                            &dir_hash,
-                            &dir_ids,
-                            mem,
-                            &dir_sizes,
-                            &dir_counts,
-                            &dir_allocs,
-                        )
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().expect("du aggregation thread panicked");
-            }
-        });
     }
 
-    // Each directory forwards its complete subtree once. Length order is a
-    // topological order even when intermediate directories are absent.
-    let mut bottom_up: Vec<_> = dir_ids
-        .iter()
-        .enumerate()
-        .map(|(slot, &id)| (mem.path_bytes(id as usize).len(), slot))
-        .collect();
-    bottom_up.sort_unstable_by_key(|&(len, _)| std::cmp::Reverse(len));
-    for (_, slot) in bottom_up {
-        let raw = mem.path_bytes(dir_ids[slot] as usize);
-        if let Some(parent) = lookup_parent(&dir_hash, &dir_ids, mem, raw) {
-            dir_sizes[parent].fetch_add(dir_sizes[slot].load(Relaxed), Relaxed);
-            dir_counts[parent].fetch_add(dir_counts[slot].load(Relaxed), Relaxed);
-            dir_allocs[parent].fetch_add(dir_allocs[slot].load(Relaxed), Relaxed);
+    fn finish(mut self) -> PathAggregate {
+        while !self.stack.is_empty() {
+            self.finish_directory();
         }
+        self.aggregate
     }
+}
 
-    // --- Assemble the child list: distinct dirs below the root, depth
-    // limited, most space first. ---
-    let mut children: Vec<DuEntry> = Vec::new();
-    let mut populated_dirs = 0;
-    for (slot, &did) in dir_ids.iter().enumerate() {
-        let size = dir_sizes[slot].load(Relaxed);
-        let allocated = dir_allocs[slot].load(Relaxed);
-        let files = dir_counts[slot].load(Relaxed);
-        if size == 0 && allocated == 0 && files == 0 {
-            continue;
-        }
-        let raw = mem.path_bytes(did as usize);
-        let rel = &raw[root_bytes.len()..];
-        let depth = rel.iter().filter(|&&b| b == b'\\' || b == b'/').count();
-        if depth == 0 {
-            continue; // the measured root itself
-        }
-        populated_dirs += 1;
-        if max_depth.is_some_and(|max| depth > max) {
-            continue;
-        }
-        children.push(DuEntry {
-            path: mem.path_at(did as usize),
-            size,
-            allocated,
-            files,
-            depth,
-        });
+fn aggregate_paths(
+    mem: &MemIndex,
+    root_bytes: &[u8],
+    files: &[u32],
+    max_depth: Option<usize>,
+) -> PathAggregate {
+    let mut traversal = PathTraversal::new(mem, root_bytes, files, max_depth);
+    for id in mem.subtree_path_order(root_bytes) {
+        traversal.visit(id);
     }
+    traversal.finish()
+}
+
+fn rank_children(mut children: Vec<DuEntry>, top: usize, by_allocated: bool) -> Vec<DuEntry> {
     let compare = |a: &DuEntry, b: &DuEntry| {
         let (ka, kb) = if by_allocated {
             (a.allocated, b.allocated)
@@ -226,107 +261,60 @@ pub fn scan(
         };
         kb.cmp(&ka).then_with(|| a.path.cmp(&b.path))
     };
-    // Preserve the public flag's pre-depth-filter meaning.
-    let truncated = populated_dirs > top;
     if children.len() > top {
         children.select_nth_unstable_by(top, compare);
         children.truncate(top);
     }
     children.sort_unstable_by(compare);
-
-    Ok(DuReport {
-        root: norm.to_string(),
-        total_bytes: total,
-        total_allocated,
-        files,
-        dirs: dirs_seen - root_present as u64,
-        entries: ids.len() as u64,
-        children,
-        truncated,
-    })
+    children
 }
 
-/// Attribute files to their nearest indexed parent. Adjacent entries often
-/// share a parent, so reuse that lookup within the chunk without allocating.
-fn aggregate(
-    chunk: &[(u32, u64, u64)],
-    dir_hash: &HashMap<u64, Vec<u32>>,
-    dir_ids: &[u32],
+/// Both paths are already on the raw-prefix stack, so only strict length
+/// and the next byte distinguish actual ancestors from lexical neighbours.
+fn is_ancestor(parent: &[u8], path: &[u8]) -> bool {
+    path.len() > parent.len() && matches!(path[parent.len()], b'\\' | b'/')
+}
+
+fn finish_directory(
+    stack: &mut Vec<Directory<'_>>,
     mem: &MemIndex,
-    dir_sizes: &[AtomicU64],
-    dir_counts: &[AtomicU64],
-    dir_allocs: &[AtomicU64],
+    root_len: usize,
+    max_depth: Option<usize>,
+    aggregate: &mut PathAggregate,
 ) {
-    let mut previous: Option<(&[u8], Option<usize>)> = None;
-    for &(id, size, allocated) in chunk {
-        let raw = mem.path_bytes(id as usize);
-        let Some(end) = raw.iter().rposition(|&b| b == b'\\' || b == b'/') else {
-            continue;
-        };
-        let parent = &raw[..end];
-        let slot = match previous {
-            Some((path, slot)) if ci_eq(path, parent) => slot,
-            _ => lookup_parent(dir_hash, dir_ids, mem, raw),
-        };
-        previous = Some((parent, slot));
-        if let Some(slot) = slot {
-            dir_sizes[slot].fetch_add(size, Relaxed);
-            dir_counts[slot].fetch_add(1, Relaxed);
-            dir_allocs[slot].fetch_add(allocated, Relaxed);
-        }
+    let dir = stack.pop().expect("nonempty directory stack");
+    if dir.files == 0 {
+        return;
     }
-}
-
-/// Missing intermediate records are allowed: use the longest indexed
-/// ancestor prefix, with exactly the same separator and ASCII-CI semantics
-/// as the original per-file ancestor walk.
-fn lookup_parent(
-    map: &HashMap<u64, Vec<u32>>,
-    dir_ids: &[u32],
-    mem: &MemIndex,
-    mut raw: &[u8],
-) -> Option<usize> {
-    while let Some(end) = raw.iter().rposition(|&b| b == b'\\' || b == b'/') {
-        raw = &raw[..end];
-        if let Some(slot) = lookup_dir(map, dir_ids, mem, raw, ci_fnv(raw)) {
-            return Some(slot);
-        }
+    let raw = dir.path;
+    if let Some(parent) = dir.parent {
+        let parent = &mut stack[parent];
+        parent.size = parent.size.wrapping_add(dir.size);
+        parent.allocated = parent.allocated.wrapping_add(dir.allocated);
+        parent.files += dir.files;
     }
-    None
-}
-
-/// Directory lookup by folded-path hash: the hash is only a prefilter, exact
-/// equality re-checks the bytes (ASCII-folded) — hash collisions cannot
-/// corrupt results.
-fn lookup_dir(
-    map: &HashMap<u64, Vec<u32>>,
-    dir_ids: &[u32],
-    mem: &MemIndex,
-    prefix: &[u8],
-    hash: u64,
-) -> Option<usize> {
-    let cands = map.get(&hash)?;
-    cands
+    let depth = raw[root_len..]
         .iter()
-        .copied()
-        .find(|&slot| ci_eq(mem.path_bytes(dir_ids[slot as usize] as usize), prefix))
-        .map(|slot| slot as usize)
-}
-
-/// FNV-1a over ASCII-folded bytes (non-ASCII compares raw, matching the
-/// engine-wide CI contract).
-fn ci_fnv(bytes: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for &b in bytes {
-        h ^= b.to_ascii_lowercase() as u64;
-        h = h.wrapping_mul(FNV_PRIME);
+        .filter(|&&b| matches!(b, b'\\' | b'/'))
+        .count();
+    if depth == 0 {
+        return;
     }
-    h
+    aggregate.populated_dirs += 1;
+    if max_depth.is_none_or(|max| depth <= max) {
+        aggregate.children.push(DuEntry {
+            path: mem.path_at(dir.id as usize),
+            size: dir.size,
+            allocated: dir.allocated,
+            files: dir.files,
+            depth,
+        });
+    }
 }
 
 /// ASCII-case-insensitive byte equality (non-ASCII raw), engine contract.
 fn ci_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    a.eq_ignore_ascii_case(b)
 }
 
 #[cfg(test)]
@@ -334,6 +322,7 @@ mod tests {
     use super::*;
     use crate::EntryMeta;
     use crate::mem::MemBuilder;
+    use std::collections::HashSet;
 
     fn file(size: u64, frn: u64) -> EntryMeta {
         EntryMeta {
@@ -549,15 +538,6 @@ mod tests {
         assert_eq!(report.children[0].allocated, 3);
         assert_eq!(report.children[0].files, 1);
         assert!(mem.find_path_idx(r"D:\target").unwrap() >= UNRELATED);
-        let old_slots = mem.find_path_idx(r"D:\target\sub").unwrap() + 1;
-        let compact_slots = report.dirs as usize + 1; // include the measured root
-        let counter_bytes = 3 * std::mem::size_of::<AtomicU64>();
-        eprintln!(
-            "du counter storage estimate: {old} B by global id -> {new} B by subtree slots",
-            old = old_slots * counter_bytes,
-            new = compact_slots * counter_bytes,
-        );
-        assert!(compact_slots < old_slots);
     }
 
     #[test]
@@ -669,6 +649,92 @@ mod tests {
     }
 
     #[test]
+    fn path_stack_keeps_lexical_neighbours_and_duplicate_casing_separate() {
+        let mut b = MemBuilder::default();
+        for path in [
+            r"D:\root\a",
+            r"D:\root\a-",
+            r"D:\root\a.",
+            r"D:\root\a0",
+            r"D:\root\a/child",
+            r"D:\root\a\child",
+            r"D:\root\aa",
+            r"D:\root\A",
+            r"D:\root\a\\",
+            r"D:\root\A-",
+            r"D:\root\empty",
+        ] {
+            b.push(path, dir());
+        }
+        for (i, path) in [
+            r"D:\root\a-\x",
+            r"D:\root\a.\x",
+            r"D:\root\a0\x",
+            r"D:\root\a/missing/x",
+            r"D:\root\a/child/x",
+            r"D:\root\a\child\x",
+            r"D:\root\a\missing\x",
+            r"D:\root\aa\x",
+            r"D:\root\a\\\x",
+            r"D:\root\a",
+            r"D:\root\a-sibling",
+            r"D:\root\z\x",
+        ]
+        .iter()
+        .enumerate()
+        {
+            b.push(path, file_alloc(10 + i as u64, i as u64, 1 + i as u64));
+        }
+        // Lower ID alias lives outside this query; the in-scope alias wins.
+        b.push(r"D:\outside\alias", file(20, 100));
+        b.push(r"D:\root\aa\alias", file(20, 100));
+        b.push(r"D:\root\a\alias", file(20, 100));
+        let mem = b.finish();
+        let report = scan(&mem, r"D:\root", None, 100, false).unwrap();
+        let expected = [
+            (r"D:\root\a", 76, 26, 5),
+            (r"D:\root\aa", 37, 27, 2),
+            (r"D:\root\a\\", 18, 8, 1),
+            (r"D:\root\a\child", 15, 5, 1),
+            (r"D:\root\a/child", 14, 4, 1),
+            (r"D:\root\a0", 12, 2, 1),
+            (r"D:\root\a.", 11, 1, 1),
+            (r"D:\root\a-", 10, 0, 1),
+        ];
+        let actual: Vec<_> = report
+            .children
+            .iter()
+            .map(|e| (e.path.as_str(), e.size, e.allocated, e.files))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            (
+                report.total_bytes,
+                report.total_allocated,
+                report.files,
+                report.dirs,
+                report.entries
+            ),
+            (206, 86, 13, 11, 25)
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let dump = tmp.path().join("du.feridx");
+        mem.save(&dump).unwrap();
+        let mapped = scan(
+            &MemIndex::load_dump(&dump).unwrap(),
+            r"D:\root",
+            None,
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            serde_json::to_value(mapped).unwrap()
+        );
+    }
+
+    #[test]
     fn rollup_preserves_wrapping_directory_and_saturating_report_totals() {
         let mut b = MemBuilder::default();
         b.push(r"D:\root\child\nested", dir());
@@ -684,23 +750,5 @@ mod tests {
             .find(|e| e.path.ends_with("child"))
             .unwrap();
         assert_eq!((child.size, child.allocated, child.files), (1, 2, 2));
-    }
-
-    #[test]
-    fn hashing_and_partition_primitives() {
-        // The walk keeps the hash of the prefix WITHOUT the current byte;
-        // at each separator that must equal ci_fnv over the path so far.
-        let raw = br"d:\proj\src\main.rs";
-        let mut h = FNV_OFFSET;
-        for (i, &b) in raw.iter().enumerate() {
-            let before = h;
-            h ^= b.to_ascii_lowercase() as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-            if i == 7 || i == 11 {
-                assert_eq!(before, ci_fnv(&raw[..i]));
-            }
-        }
-        assert!(ci_eq(br"d:\proj", br"D:\PROJ"));
-        assert!(!ci_eq(br"d:\proj", br"d:\proj2"));
     }
 }

@@ -130,15 +130,20 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let mut disk_usage = Vec::new();
-    if dump.is_some() {
-        for root in [r"D:\Kita-Tools\Coding\fer", r"D:\Kita-Tools\Coding", r"D:\"] {
+    let roots = if dump.is_some() {
+        vec![r"D:\Kita-Tools\Coding\fer", r"D:\Kita-Tools\Coding", r"D:\"]
+    } else {
+        vec![r"D:\bench\project0500", r"D:\bench"]
+    };
+    for root in roots {
+        for depth in [Some(0), Some(1), None] {
             let first = Instant::now();
-            let report = file_engine_rust::du::scan(&mem, root, Some(1), 20, false)?;
+            let report = file_engine_rust::du::scan(&mem, root, depth, 20, false)?;
             let first_us = first.elapsed().as_secs_f64() * 1e6;
             disk_usage.push(serde_json::json!({
-                "root":root, "first_us":first_us,
+                "root":root, "depth":depth, "first_us":first_us,
                 "fingerprint": format!("{:016x}", fingerprint(serde_json::to_vec(&report)?)),
-                "median_us":measure(|| file_engine_rust::du::scan(&mem,root,Some(1),20,false).unwrap())
+                "median_us":measure(|| file_engine_rust::du::scan(&mem,root,depth,20,false).unwrap())
             }));
         }
     }
