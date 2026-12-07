@@ -1173,6 +1173,18 @@ impl MemIndex {
                 list.iter()
                     .any(|p| !p.is_empty() && path_contains(self.path_bytes(i), p.as_bytes(), true))
             }),
+            Term::NameWild(pattern) | Term::PathWild(pattern) => {
+                let names = matches!(term, Term::NameWild(_));
+                let prog = GlobProg::compile(&glob_tokens(pattern));
+                let prefix = glob_prefix(pattern);
+                retain(&|i| {
+                    let hay = if names { self.name_l_bytes(i) } else { self.path_bytes(i) };
+                    // The name permutation anchors literal prefixes of at
+                    // least two bytes; path globs and one-byte prefixes keep
+                    // the engine's existing substring semantics.
+                    (!names || prefix.len() < 2 || hay.starts_with(&prefix)) && prog.matches(hay)
+                });
+            }
             Term::Size { min, max } => retain(&|i| {
                 (min.unwrap_or(0)..max.unwrap_or(u64::MAX)).contains(&self.entries[i].size)
             }),
@@ -1196,14 +1208,6 @@ impl MemIndex {
                     subtract(ids, &matches)
                 } else {
                     matches
-                };
-            }
-            _ => {
-                let matches = self.eval(term).into_owned();
-                *ids = if exclude {
-                    subtract(ids, &matches)
-                } else {
-                    intersect(ids, &matches)
                 };
             }
         }
@@ -1316,7 +1320,7 @@ impl MemIndex {
 
     /// Top-`limit` hits of `ids` in the requested order.
     ///
-    /// Try existing sorted permutations, then a bounded heap for small pages;
+    /// Try existing sorted permutations, selective zero-size ties, then a heap;
     /// `select_nth_unstable_by` handles the remaining cases in O(n). Only the
     /// N winners are turned into strings. The result is a true top-N under
     /// [`SortKey::cmp_hits`], independent of the input order of `ids`.
@@ -1325,6 +1329,13 @@ impl MemIndex {
             return Vec::new();
         }
         if let Some(page) = self.sorted_index_page(ids, limit, sort, desc) {
+            return self.hits(&page, limit);
+        }
+        if !desc
+            && matches!(sort, SortKey::Size | SortKey::Allocated)
+            && ids.len() / 16 > limit
+            && let Some(page) = self.zero_key_page(ids, limit, sort)
+        {
             return self.hits(&page, limit);
         }
         if limit <= 1024
@@ -1351,11 +1362,91 @@ impl MemIndex {
 
     fn select_page(&self, ids: &mut Vec<u32>, limit: usize, sort: SortKey, desc: bool) {
         let cmp = |a: &u32, b: &u32| self.cmp_entries(*a as usize, *b as usize, sort, desc);
-        if ids.len() > limit {
-            ids.select_nth_unstable_by(limit - 1, cmp);
-            ids.truncate(limit);
+        select_top(ids, limit, cmp);
+    }
+
+    /// Zero is the minimum unsigned size key. If it fills the page, only
+    /// those ties can win; partition them by raw path without comparing
+    /// paths for every nonzero candidate or repeatedly reading the size key.
+    fn zero_key_page(&self, ids: &[u32], limit: usize, sort: SortKey) -> Option<Vec<u32>> {
+        if sort == SortKey::Allocated {
+            // When most candidates tie, gathering a separate zero bucket
+            // saves little. A bounded sample chooses the ordinary heap;
+            // it never decides membership or contributes output IDs.
+            let (samples, zeros) = ids.iter().step_by((ids.len() / 64).max(1)).take(64)
+                .filter(|&&id| (id as usize) < self.len())
+                .fold((0, 0), |(n, z), &id| (n + 1, z + usize::from(self.alloc_at(id as usize) == 0)));
+            if zeros == 0 || zeros * 2 >= samples {
+                return None;
+            }
         }
-        ids.sort_unstable_by(cmp);
+        if sort == SortKey::Size {
+            let range = self.key_range(&self.by_size, |e| e.size, 0, 1);
+            if range.len() < limit {
+                return None;
+            }
+            // A sparse zero group is cheaper to intersect through by_size
+            // than to read the Entry of every matched file. Duplicates or
+            // unordered inputs use the scan below, preserving multiplicity.
+            if range.len() < ids.len() / 16 && self.ids_are_ordered(ids) {
+                let zeros: Vec<_> = range.iter().copied()
+                    .filter(|id| ids.binary_search(id).is_ok()).collect();
+                return (zeros.len() >= limit).then(|| self.raw_path_page(zeros, limit));
+            }
+        }
+        let zeros: Vec<u32> = ids.iter().copied()
+            .filter(|&id| {
+                let i = id as usize;
+                i < self.len() && match sort {
+                    SortKey::Size => self.entries[i].size == 0,
+                    SortKey::Allocated => self.alloc_at(i) == 0,
+                    _ => unreachable!("unsigned size sort"),
+                }
+            }).collect();
+        if zeros.len() < limit {
+            return None;
+        }
+        Some(self.raw_path_page(zeros, limit))
+    }
+
+    /// Select raw-path ties in four-byte steps. A prefix below the page's
+    /// boundary is already a winner; only the equal-prefix bucket needs the
+    /// next step. Retain full comparison for short paths (including embedded
+    /// zero bytes) and the final small bucket.
+    fn raw_path_page(&self, ids: Vec<u32>, limit: usize) -> Vec<u32> {
+        let mut ranked: Vec<_> = ids.into_iter().map(|id| (0u32, id)).collect();
+        let mut out = Vec::with_capacity(limit);
+        let mut offset = 0;
+        while ranked.len() / 16 > limit - out.len() {
+            for (key, id) in &mut ranked {
+                let path = &self.path_bytes(*id as usize)[offset..];
+                *key = (sort_prefix(&path[..path.len().min(4)], false) >> 32) as u32;
+            }
+            let boundary = ranked
+                .select_nth_unstable_by_key(limit - out.len() - 1, |r| r.0).1.0;
+            ranked.retain(|&(key, id)| {
+                if key < boundary {
+                    out.push(id);
+                }
+                key == boundary
+            });
+            offset += 4;
+            if ranked.iter().any(|&(_, id)| self.path_bytes(id as usize).len() <= offset) {
+                break;
+            }
+        }
+        let compare = |a: &u32, b: &u32| self.path_bytes(*a as usize).cmp(self.path_bytes(*b as usize));
+        select_top(&mut ranked, limit - out.len(), |a, b| compare(&a.1, &b.1));
+        out.extend(ranked.into_iter().map(|r| r.1));
+        out.sort_unstable_by(compare);
+        out
+    }
+
+    fn ids_are_ordered(&self, ids: &[u32]) -> bool {
+        // Bitwise folding keeps the full valid-id check vectorizable. A
+        // short-circuit `all` adds a branch per pair in this hot path.
+        ids.last().is_none_or(|&id| (id as usize) < self.len())
+            && ids.windows(2).fold(true, |ordered, w| ordered & (w[0] < w[1]))
     }
 
     fn name_sort_exceptions(&self) -> &[u32] {
@@ -1377,8 +1468,8 @@ impl MemIndex {
         let rank = |id: u32| {
             let i = id as usize;
             let key = match sort {
-                SortKey::Name => sort_prefix(basename_bytes(self.path_bytes(i))),
-                SortKey::Path => sort_prefix(self.path_bytes(i)),
+                SortKey::Name => sort_prefix(basename_bytes(self.path_bytes(i)), true),
+                SortKey::Path => sort_prefix(self.path_bytes(i), true),
                 SortKey::Size => self.entries[i].size,
                 SortKey::Allocated => self.alloc_at(i),
                 SortKey::Mtime => self.entries[i].mtime as u64 ^ (1 << 63),
@@ -1425,14 +1516,7 @@ impl MemIndex {
         sort: SortKey,
         desc: bool,
     ) -> Option<Vec<u32>> {
-        // Bitwise folding keeps the large valid-id check vectorizable; a
-        // short-circuit `all` adds a branch per pair in this hot path.
-        if ids.len() / 16 <= limit
-            || ids.last().is_some_and(|&id| id as usize >= self.len())
-            || !ids
-                .windows(2)
-                .fold(true, |ordered, w| ordered & (w[0] < w[1]))
-        {
+        if ids.len() / 16 <= limit || !self.ids_are_ordered(ids) {
             return None;
         }
         let perm = match sort {
@@ -1955,12 +2039,7 @@ impl MemIndex {
             return self.all_ids();
         }
         let prog = GlobProg::compile(&tokens);
-        let prefix: String = pattern
-            .chars()
-            .take_while(|c| *c != '*' && *c != '?')
-            .flat_map(char::to_lowercase)
-            .collect();
-        let prefix: Vec<u8> = prefix.into_bytes();
+        let prefix = glob_prefix(pattern);
         let mut out = Vec::new();
         if use_names && prefix.len() >= 2 {
             let lo = self
@@ -1981,39 +2060,17 @@ impl MemIndex {
             out.sort_unstable();
             return out;
         }
-        // Anchored-end fast path (`*<seg>` / `<seg>` patterns): a suffix
-        // match on the name is a prefix match on the reversed name — the
-        // `*.rs` trick generalized to `?`. `a?c` drops from a whole-arena
-        // seed scan + per-candidate bit-parallel verify (~200ms) to one
-        // binary-search range over `by_rev` plus a short tail compare.
+        // A literal suffix narrows by_rev, but is only a prefilter: every
+        // earlier segment must still match. Reverse Unicode characters like
+        // the stored arena, not UTF-8 bytes (e.g. *?告).
         if use_names
             && prog.anchored_end
-            && let Some(seg) = tokens.rsplit(|t| *t == GTok::Star).next()
-            && let Some(GTok::Lit(last)) = seg.last().copied()
+            && let Some(suffix) = pattern.rsplit(['*', '?']).next().filter(|s| !s.is_empty())
         {
-            // rev_seg = reversed segment; its first byte is the segment's
-            // LAST byte (`last`), which must be a literal for the by_rev
-            // range to be useful.
-            let rev_seg: Vec<GTok> = seg.iter().rev().copied().collect();
-            let key = [last];
-            let lo = self
-                .by_rev
-                .partition_point(|&i| rev_of(&self.entries, &self.revs, i) < key.as_slice());
-            let hi = self.by_rev.partition_point(|&i| {
-                let r = rev_of(&self.entries, &self.revs, i);
-                r < key.as_slice() || (r.len() >= key.len() && r[0] == last)
-            });
-            for &i in &self.by_rev[lo..hi] {
-                let e = &self.entries[i as usize];
-                let rev = &self.revs[e.rev_off as usize..e.rev_off as usize + e.rev_len as usize];
-                if rev.len() >= rev_seg.len()
-                    && rev_seg.iter().enumerate().all(|(j, t)| match t {
-                        GTok::Lit(b) => rev[j] == *b,
-                        GTok::Any => true,
-                        GTok::Star => unreachable!("segments contain no stars"),
-                    })
-                {
-                    out.push(e.id);
+            let rev = lower_rev(suffix);
+            for &i in self.rev_prefix_indexes(rev.as_bytes()) {
+                if prog.matches(self.name_l_bytes(i as usize)) {
+                    out.push(i);
                 }
             }
             out.sort_unstable();
@@ -2396,12 +2453,12 @@ fn basename_bytes(p: &[u8]) -> &[u8] {
     }
 }
 
-/// A big-endian prefix has the same ordering as folded bytes. Equal prefixes
+/// A big-endian prefix has the same ordering as its bytes. Equal prefixes
 /// (including padding) are always resolved with the complete sort key.
-fn sort_prefix(bytes: &[u8]) -> u64 {
+fn sort_prefix(bytes: &[u8], fold_case: bool) -> u64 {
     let mut prefix = [0; 8];
     for (dest, &src) in prefix.iter_mut().zip(bytes) {
-        *dest = fold(src);
+        *dest = if fold_case { fold(src) } else { src };
     }
     u64::from_be_bytes(prefix)
 }
@@ -2421,6 +2478,18 @@ fn sift_down<T>(heap: &mut [T], mut root: usize, cmp: &impl Fn(&T, &T) -> Orderi
         heap.swap(root, child);
         root = child;
     }
+}
+
+fn select_top<T>(items: &mut Vec<T>, limit: usize, cmp: impl Fn(&T, &T) -> Ordering) {
+    if limit == 0 {
+        items.clear();
+        return;
+    }
+    if items.len() > limit {
+        items.select_nth_unstable_by(limit - 1, &cmp);
+        items.truncate(limit);
+    }
+    items.sort_unstable_by(cmp);
 }
 
 #[inline]
@@ -2880,6 +2949,14 @@ enum GTok {
     Star,
 }
 
+fn glob_prefix(pattern: &str) -> Vec<u8> {
+    pattern.chars()
+        .take_while(|c| *c != '*' && *c != '?')
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .into_bytes()
+}
+
 fn glob_tokens(p: &str) -> Vec<GTok> {
     let mut out: Vec<GTok> = Vec::new();
     for c in p.chars().flat_map(char::to_lowercase) {
@@ -3008,7 +3085,9 @@ fn bit_seg_match(
     let target = 1u64 << (n - 1);
     let mut state: u64 = 0;
     if anchored {
-        for &b in &hay[start..] {
+        // A fixed-length final segment has exactly one possible start.
+        // Earlier segments already checked that start + n <= hay.len().
+        for &b in &hay[hay.len() - n..] {
             // compile() includes both ASCII cases in each literal mask.
             state = ((state << 1) | 1) & masks[b as usize];
         }
@@ -3690,6 +3769,68 @@ mod tests {
     }
 
     #[test]
+    fn zero_size_pages_preserve_raw_path_ties_and_fallbacks() {
+        let mut b = MemBuilder::default();
+        for i in 0..8192 {
+            b.push(
+                &format!(r"D:\ties\{}\{:05}.txt", ["Z", "a", "A", "z", "报告"][i % 5], 8191 - i),
+                EntryMeta {
+                    size: if i % 37 == 0 { 0 } else { i as u64 },
+                    allocated: if i % 5 == 0 { 0 } else { u64::MAX },
+                    ..EntryMeta::default()
+                },
+            );
+        }
+        let mut mem = b.finish();
+        let all = mem.all_ids();
+        let sparse: Vec<_> = all.iter().copied().filter(|id| id % 6 == 1).collect();
+        let mut shuffled = all.clone();
+        shuffled.reverse();
+        shuffled.extend([0, 0, 7, u32::MAX]);
+        for legacy in [false, true] {
+            if legacy {
+                mem.sec.alloc = None;
+            }
+            for ids in [&all, &sparse, &shuffled] {
+                for key in [SortKey::Size, SortKey::Allocated] {
+                    for desc in [false, true] {
+                        let mut expected = mem.hits(ids, usize::MAX);
+                        expected.sort_by(|a, b| key.cmp_hits(a, b, desc));
+                        for limit in [0, 1, 100, 1024, 8193] {
+                            assert_eq!(
+                                mem.hits_sorted(ids, limit, key, desc).iter().map(|h| &h.path).collect::<Vec<_>>(),
+                                expected.iter().take(limit).map(|h| &h.path).collect::<Vec<_>>(),
+                                "{key:?} desc={desc} limit={limit} legacy={legacy}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_path_pages_handle_prefix_boundaries_and_short_keys() {
+        let mut b = MemBuilder::default();
+        for i in 0..4096 {
+            let name = ["", "a", "a\0", "a\0\0", "A", "a-long-prefix-000", "报告"][i % 7];
+            b.push(&format!(r"D:\ties\{name}"), EntryMeta::default());
+        }
+        let mem = b.finish();
+        let ids = mem.all_ids();
+        let mut expected: Vec<_> = ids.iter().map(|&i| mem.path_bytes(i as usize)).collect();
+        expected.sort_unstable();
+        for limit in [1, 100, 600, 4096] {
+            let actual = mem.raw_path_page(ids.clone(), limit);
+            assert_eq!(
+                actual.iter().map(|&i| mem.path_bytes(i as usize)).collect::<Vec<_>>(),
+                expected[..limit],
+                "limit={limit}"
+            );
+        }
+    }
+
+    #[test]
     fn small_page_heap_matches_hit_comparator() {
         let mut b = MemBuilder::default();
         let names = [
@@ -3830,6 +3971,89 @@ mod tests {
                     mem.glob_trigram_candidates(&tokens),
                     "{pattern:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn glob_search_and_candidate_filters_match_dp() {
+        let mut b = MemBuilder::default();
+        for name in [
+            "monitor.rs", "api.rs", "xmonitor.rs", "abfoo.rs", "xabfoo.rs",
+            "abc", "axc", "bc", "aaa", "报告", "a报告", "报告.rs",
+            "ÉFILE.rs", "éfile.rs", "xK.rs", "x报告", "AbC.txt",
+        ] {
+            b.push(&format!(r"D:\Scope\{name}"), EntryMeta::default());
+        }
+        b.push(&format!(r"D:\Scope\{}z.rs", "a".repeat(70)), EntryMeta::default());
+        let scoped = b.entries.len() as u32;
+        for i in 0..600 {
+            b.push(&format!(r"D:\other\file_{i:04}.rs"), EntryMeta::default());
+        }
+        let mut mem = b.finish();
+        let tmp = tempfile::tempdir().unwrap();
+        let dump = tmp.path().join("glob.feridx");
+        mem.save(&dump).unwrap();
+        let mut mapped = MemIndex::load_dump(&dump).unwrap();
+        let mut patterns: Vec<String> = [
+            "*monitor*.rs", "*missing*.rs", "a*c", "*a*b*c", "*a?c",
+            "*m?*", "*r?", "???", "ab*", "a*", "*", "**",
+            "*?告", "*报?告", "报???", "*?É*.rs", "*K*.rs", "*a?c*",
+            r"*\*monitor*.rs", r"D:\scope\ab*", r"*\*?告", r"*\m?*",
+        ].into_iter().map(str::to_string).collect();
+        patterns.push(format!("*{}?.rs", "a".repeat(70)));
+        let mut seed = 0x9e37_79b9u64;
+        for _ in 0..128 {
+            let mut p = String::from("?");
+            for _ in 0..7 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                p.push(b"abcmr.*?"[seed as usize % 8] as char);
+            }
+            patterns.push(p);
+        }
+        for mem in [&mut mem, &mut mapped] {
+            let trigrams = mem.sec.trigrams;
+            for indexed in [true, false] {
+                mem.sec.trigrams = if indexed { trigrams } else { View::from_slice(&[]) };
+                for pattern in &patterns {
+                    let q = Query::parse(pattern).unwrap();
+                    let (p, names) = match &q.include[0] {
+                        Term::NameWild(p) => (p, true),
+                        Term::PathWild(p) => (p, false),
+                        other => panic!("expected wildcard, got {other:?}"),
+                    };
+                    let tokens = glob_tokens(p);
+                    let prefix = p.split(['*', '?']).next().unwrap().as_bytes();
+                    let expected: Vec<_> = (0..mem.len() as u32)
+                        .filter(|&id| {
+                            let hay = if names {
+                                mem.name_l_bytes(id as usize)
+                            } else {
+                                mem.path_bytes(id as usize)
+                            };
+                            (!names || prefix.len() < 2 || hay.starts_with(prefix))
+                                && glob_match_dp(&tokens, hay)
+                        })
+                        .collect();
+                    assert_eq!(mem.search(&q), expected, "global {pattern} indexed={indexed}");
+                    for exclude in [false, true] {
+                        let expected: Vec<_> = (0..scoped)
+                            .filter(|id| expected.contains(id) != exclude)
+                            .collect();
+                        let term = format!("{}{pattern}", if exclude { "!" } else { "" });
+                        for combined in [
+                            format!(r"parent:D:\scope\ {term}"),
+                            format!(r"{term} parent:D:\scope\"),
+                        ] {
+                            assert_eq!(
+                                mem.search(&Query::parse(&combined).unwrap()), expected,
+                                "{combined} indexed={indexed}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
