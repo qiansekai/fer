@@ -33,17 +33,18 @@ use ferapi::{FerClient, Hit, SearchResult};
 use query::{SearchState, SortKey, sort_from_column};
 
 const PAD: i32 = 8;
-/// 自绘菜单栏高度（逻辑像素）：Win10 的系统菜单栏无法跟随深色，改在客户区自绘。
-const MENU_H: i32 = 22;
-const TITLE_BASE: &str = "fer GUI - File Express Retriever";
+const RESULTS_Y: i32 = 64;
+const STATUS_H: i32 = 26;
+const TITLE_BASE: &str = "fer GUI";
+const SEARCH_TITLES: [&str; 5] = ["名称", "所在目录", "大小", "修改时间", "类型"];
 const TIMER_PUMP: usize = 1;
 /// 输入防抖期间的泵间隔。
-const TIMER_PUMP_MS: u32 = 40;
+const TIMER_PUMP_MS: u32 = 20;
 /// 空闲心跳间隔：只用来兜底处理迟到的回包，不做事时开销可忽略。
 const TIMER_IDLE_MS: u32 = 200;
 const TIMER_STATS: usize = 2;
 const TIMER_STATS_MS: u32 = 4000;
-const DEBOUNCE_MS: u64 = 150;
+const DEBOUNCE_MS: u64 = 80;
 /// 快捷筛选 chip：(显示文本, 查询 term, 互斥组)。
 ///
 /// 语义是**开关**：点一次加入、再点一次移除；互斥组内加入新值会先剔除同组旧值
@@ -57,24 +58,15 @@ const CHIP_DEFS: [(&str, &str, Option<&str>); 6] = [
 	("隐藏", "hidden:true", None),
 ];
 const HTTP_TIMEOUT: Duration = Duration::from_millis(4000);
-/// 结果表右键菜单（复用菜单栏命令 ID，两者走同一个 menu_command 分派）。
-const CONTEXT_MENU_IDS: [u16; 6] = [
-	menu::CMD_OPEN,
-	menu::CMD_REVEAL,
-	menu::CMD_DU_ANALYZE,
-	menu::CMD_COPY_PATH,
-	menu::CMD_COPY_NAME,
-	menu::CMD_COPY_DIR,
-];
 /// 动态「最近查询」菜单项 ID 基址（ID = 基址 + 历史序号）。
 const MENU_HISTORY_BASE: u16 = 1000;
 const MENU_HISTORY_CLEAR: u16 = 1999;
 /// 加速键专用命令（不属菜单栏，只给窗口消息循环用）。
 const CMD_HISTORY_OPEN: u16 = 1998;
-/// Enter 加速键：焦点在搜索框=立即搜索，焦点在结果表=打开/下钻（用焦点判断，不改列表语义）。
 const CMD_ENTER_KEY: u16 = 1997;
+const CMD_FOCUS_SEARCH: u16 = 1996;
+
 fn main() {
-	theme::prefer_dark_app_mode();
 	if let Err(err) = App::create_and_run() {
 		w::HWND::NULL
 			.MessageBox(&err.to_string(), "fer GUI - uncaught error", co::MB::ICONERROR)
@@ -103,7 +95,7 @@ fn breadcrumb(path: &str) -> String {
 /// 结果表当前承载的内容类型。
 #[derive(Debug, Clone, PartialEq)]
 enum Mode {
-	/// 普通文件搜索（双击=资源管理器定位）。
+	/// 普通文件搜索（双击打开）。
 	Search,
 	/// 目录占用聚合（双击=下钻该子目录）。
 	Du { root: String },
@@ -116,11 +108,11 @@ struct AppState {
 	/// 输入防抖：待发起的查询与其最后编辑时间（0 = 无待发起）。
 	pending_query: String,
 	pending_since_ms: u64,
-	index_line: String,
+	/// 每次编辑立即撤销旧请求的显示资格，包含防抖窗口和清空操作。
+	active_search: Option<u64>,
+	focus_results: bool,
 	/// 首次 WM_TIMER 才做启动初始化（定时器绑定在 wm_create 之后）。
 	bootstrapped: bool,
-	/// 右键菜单作用的行号（菜单命令回调是窗口级，无法带参）。
-	context_row: Option<usize>,
 	/// 当前结果表模式。
 	mode: Mode,
 	/// 占用请求的独立代际号（与搜索代际互不干扰）。
@@ -132,17 +124,12 @@ struct AppState {
 #[derive(Clone)]
 struct App {
 	wnd: gui::WindowMain,
-	/// 自绘菜单栏按钮（文件/编辑/视图/搜索/工具）。
-	menu_buttons: Vec<gui::Button>,
 	txt_query: gui::Edit,
-	btn_search: gui::Button,
+	btn_history: gui::Button,
 	/// 行负载 = 结果序号（供键盘/右键按行定位，不依赖 ListView 的 uid）。
 	list: gui::ListView<usize>,
 	chips: Vec<gui::CheckBox>,
 	btn_du: gui::Button,
-	btn_up: gui::Button,
-	btn_rebuild: gui::Button,
-	btn_serve: gui::Button,
 	lbl_status: gui::Label,
 	lbl_index: gui::Label,
 	/// 深色画刷（裸句柄；进程退出由系统回收）。
@@ -236,25 +223,19 @@ fn wake_pump(hwnd_raw: isize) {
 	}
 }
 
-/// Windows 的 MEASUREITEMSTRUCT（winsafe 未封装，按官方定义自声明）。
-#[repr(C)]
-struct MeasureItemStruct {
-	ctl_type: u32,
-	ctl_id: u32,
-	item_id: u32,
-	item_width: u32,
-	item_height: u32,
-	item_data: usize,
+fn plain_key() -> bool {
+	![co::VK::CONTROL, co::VK::SHIFT, co::VK::MENU].iter().any(|&key| w::GetKeyState(key).0)
 }
 
 impl App {
 	fn create_and_run() -> w::AnyResult<i32> {
+		let dark = theme::init_dark_mode();
 		let cfg = Config::load();
 		let (tx, rx) = mpsc::channel::<TaskMsg>();
 
 		// 结果表的小图标列表；生命周期跟进程（forget 掉 guard，避免离开作用域即销毁）。
 		let icon_list = {
-			let himgl = w::HIMAGELIST::Create(w::SIZE::with(16, 16), co::ILC::COLOR32, 32, 32)
+			let himgl = w::HIMAGELIST::Create(w::SIZE::with(gui::dpi_x(16), gui::dpi_y(16)), co::ILC::COLOR32, 32, 32)
 				.map_err(|e| e.to_string())?;
 			let raw = himgl.ptr() as isize;
 			std::mem::forget(himgl);
@@ -265,139 +246,81 @@ impl App {
 		let win_w = 1180;
 		let win_h = 720;
 
-		// 加速键表：由消息循环的 TranslateAccelerator 处理，不依赖焦点。
-		// 起因（R4-D1 实测）：comctl32 的 ListView 会吞掉 VK_ESCAPE、不产生 LVN_KEYDOWN，
-		// 挂在结果表上的 Esc 分支永不命中；Backspace 则正常。
-		// 只放「在输入框里没有默认语义」的键：Esc（取消/退出占用）与 Ctrl+H（历史）。
-		// 教训（2026-09-30 用户报障）：加速键由 TranslateAccelerator 在消息循环层面**无条件**拦截，
-		// 一旦把 Backspace / Ctrl+C 放进来，搜索框就再也收不到它们 —— 表现为「输入框不能退格删除」
-		// 与「输入框里 Ctrl+C 复制不了文本」。这两个键只在结果表有焦点时才有意义，
-		// 因此留在 ListView 的 lvn_key_down（见 events()）里，不进加速键表。
+		// 编辑操作和方向键留给聚焦控件，避免干扰输入法和原生文本选择。
+		let key = co::ACCELF::VIRTKEY;
+		let ctrl = key | co::ACCELF::CONTROL;
 		let accel = w::HACCEL::CreateAcceleratorTable(&[
-			w::ACCEL { fVirt: co::ACCELF::VIRTKEY, key: co::VK::ESCAPE, cmd: menu::CMD_MODE_SEARCH },
-			w::ACCEL {
-				fVirt: co::ACCELF::VIRTKEY | co::ACCELF::CONTROL,
-				key: unsafe { co::VK::from_raw(0x48) },
-				cmd: CMD_HISTORY_OPEN,
-			},
-			// Enter 在输入框里没有默认语义（非对话框窗口无默认按钮），放进来可让「打完字回车即搜」；
-			// 结果表里的 Enter 语义由回调内的焦点判断保持（打开/下钻）。
-			w::ACCEL { fVirt: co::ACCELF::VIRTKEY, key: co::VK::RETURN, cmd: CMD_ENTER_KEY },
-		])
-		.ok();
+			w::ACCEL { fVirt: key, key: co::VK::ESCAPE, cmd: menu::CMD_MODE_SEARCH },
+			w::ACCEL { fVirt: ctrl, key: co::VK::CHAR_H, cmd: CMD_HISTORY_OPEN },
+			w::ACCEL { fVirt: ctrl, key: co::VK::CHAR_F, cmd: CMD_FOCUS_SEARCH },
+			w::ACCEL { fVirt: ctrl, key: co::VK::CHAR_L, cmd: CMD_FOCUS_SEARCH },
+			w::ACCEL { fVirt: ctrl, key: co::VK::RETURN, cmd: menu::CMD_REVEAL },
+			w::ACCEL { fVirt: key, key: co::VK::F5, cmd: menu::CMD_SEARCH_NOW },
+			w::ACCEL { fVirt: key, key: co::VK::RETURN, cmd: CMD_ENTER_KEY },
+		])?;
 
-		let bg_brush = unsafe { w::HBRUSH::from_ptr(theme::solid(theme::BG)) };
-		let wnd = gui::WindowMain::new(gui::WindowMainOpts {
+		let mut opts = gui::WindowMainOpts {
 			title: TITLE_BASE,
 			size: gui::dpi(win_w, win_h),
-			// 系统菜单栏在 Win10 无法变深，改在客户区顶部自绘（见 menu_buttons）。
-			accel_table: accel,
+			menu: menu::build_menu_bar()?,
+			accel_table: Some(accel),
 			class_icon: gui::Icon::Id(1),
-			class_bg_brush: gui::Brush::Handle(bg_brush),
 			..Default::default()
-		});
-
-		// 自绘菜单栏：扁平按钮，点击弹出 owner-draw 深色下拉菜单。
-		let menu_buttons: Vec<gui::Button> = menu::MENUS
-			.iter()
-			.enumerate()
-			.map(|(i, (title, _))| {
-				gui::Button::new(&wnd, gui::ButtonOpts {
-					text: title,
-					position: gui::dpi(PAD + i as i32 * 62, 0),
-					width: gui::dpi_x(58),
-					height: gui::dpi_y(MENU_H),
-					control_style: co::BS::FLAT,
-					..Default::default()
-				})
-			})
-			.collect();
-
+		};
+		if dark {
+			opts.class_bg_brush = gui::Brush::Handle(unsafe { w::HBRUSH::from_ptr(theme::solid(theme::BG)) });
+		}
+		let wnd = gui::WindowMain::new(opts);
+		let button_width = 88;
 		let txt_query = gui::Edit::new(&wnd, gui::EditOpts {
-			position: gui::dpi(PAD, PAD + MENU_H),
-			width: gui::dpi_x(win_w - PAD * 2 - 110),
-			height: gui::dpi_y(26),
+			position: gui::dpi(PAD, PAD),
+			width: gui::dpi_x(win_w - PAD * 3 - button_width),
+			height: gui::dpi_y(24),
 			control_style: co::ES::AUTOHSCROLL,
 			resize_behavior: (gui::Horz::Resize, gui::Vert::None),
 			..Default::default()
 		});
 
-		let btn_search = gui::Button::new(&wnd, gui::ButtonOpts {
-			text: "搜索",
-			position: gui::dpi(win_w - PAD - 100, PAD + MENU_H),
-			width: gui::dpi_x(100),
-			height: gui::dpi_y(26),
-			resize_behavior: (gui::Horz::Repos, gui::Vert::None),
-			..Default::default()
-		});
-
-		let chips = Self::build_chips(&wnd);
-
-		// 工具栏（Everything 式：功能从按钮/菜单进入，搜索框只做搜索）
-		let tools_x = PAD + 6 * 70 + 14;
-		let btn_du = gui::Button::new(&wnd, gui::ButtonOpts {
-			text: "占用分析",
-			position: gui::dpi(tools_x, PAD + MENU_H + 32),
-			width: gui::dpi_x(80),
-			height: gui::dpi_y(24),
-			..Default::default()
-		});
-		let btn_up = gui::Button::new(&wnd, gui::ButtonOpts {
-			text: "返回上级",
-			position: gui::dpi(tools_x + 84, PAD + MENU_H + 32),
-			width: gui::dpi_x(80),
-			height: gui::dpi_y(24),
-			..Default::default()
-		});
-		let btn_rebuild = gui::Button::new(&wnd, gui::ButtonOpts {
-			text: "重建索引",
-			position: gui::dpi(tools_x + 168, PAD + MENU_H + 32),
-			width: gui::dpi_x(80),
-			height: gui::dpi_y(24),
-			..Default::default()
-		});
-		let btn_serve = gui::Button::new(&wnd, gui::ButtonOpts {
-			text: "启动服务",
-			position: gui::dpi(tools_x + 252, PAD + MENU_H + 32),
-			width: gui::dpi_x(80),
-			height: gui::dpi_y(24),
-			..Default::default()
-		});
-
 		let list = gui::ListView::<usize>::new(&wnd, gui::ListViewOpts {
-			position: gui::dpi(PAD, PAD + MENU_H + 34 + 30),
-			size: gui::dpi(win_w - PAD * 2, win_h - PAD * 2 - MENU_H - 34 - 30 - 22),
+			position: gui::dpi(0, RESULTS_Y),
+			size: gui::dpi(win_w, win_h - RESULTS_Y - STATUS_H),
 			control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS,
-			control_ex_style: co::LVS_EX::FULLROWSELECT
-				| co::LVS_EX::DOUBLEBUFFER,
+			control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER
+				| co::LVS_EX::LABELTIP | co::LVS_EX::INFOTIP,
+			window_ex_style: co::WS_EX::default(),
 			resize_behavior: (gui::Horz::Resize, gui::Vert::Resize),
 			columns: &[
-				("名称", gui::dpi_x(300)),
-				("所在目录", gui::dpi_x(430)),
-				("大小", gui::dpi_x(80)),
-				("修改时间", gui::dpi_x(130)),
-				("类型", gui::dpi_x(60)),
+				(SEARCH_TITLES[0], gui::dpi_x(290)),
+				(SEARCH_TITLES[1], gui::dpi_x(430)),
+				(SEARCH_TITLES[2], gui::dpi_x(96)),
+				(SEARCH_TITLES[3], gui::dpi_x(150)),
+				(SEARCH_TITLES[4], gui::dpi_x(86)),
 			],
 			..Default::default()
 		});
 
-		let lbl_status = gui::Label::new(&wnd, gui::LabelOpts {
-			text: "就绪",
-			position: gui::dpi(PAD, win_h - PAD - 18),
-			size: gui::dpi(win_w - PAD * 2 - 430, 18),
-			resize_behavior: (gui::Horz::Resize, gui::Vert::Repos),
+		let button = |text: &str, y| gui::Button::new(&wnd, gui::ButtonOpts {
+			text,
+			position: gui::dpi(win_w - PAD - button_width, y),
+			width: gui::dpi_x(button_width),
+			height: gui::dpi_y(24),
+			resize_behavior: (gui::Horz::Repos, gui::Vert::None),
 			..Default::default()
 		});
+		let btn_history = button("最近搜索", PAD);
+		let btn_du = button("占用分析", 36);
+		let chips = Self::build_chips(&wnd);
 
-		// 右半区独立显示索引/服务状态，避免 4s 一次的轮询把搜索状态覆盖掉。
-		let lbl_index = gui::Label::new(&wnd, gui::LabelOpts {
-			text: "",
-			position: gui::dpi(win_w - PAD - 424, win_h - PAD - 18),
-			size: gui::dpi(424, 18),
-			control_style: co::SS::RIGHT,
-			resize_behavior: (gui::Horz::Repos, gui::Vert::Repos),
+		let status = |text: &str, right| gui::Label::new(&wnd, gui::LabelOpts {
+			text,
+			position: gui::dpi(PAD, win_h - STATUS_H),
+			size: gui::dpi(win_w / 2 - PAD, STATUS_H),
+			control_style: co::SS::CENTERIMAGE | co::SS::ENDELLIPSIS | co::SS::NOPREFIX
+				| if right { co::SS::RIGHT } else { co::SS::LEFT },
 			..Default::default()
 		});
+		let lbl_status = status("就绪", false);
+		let lbl_index = status("", true);
 
 		let state = Rc::new(RefCell::new(AppState {
 			search: SearchState::new(cfg.limit),
@@ -405,9 +328,9 @@ impl App {
 			hits: Vec::new(),
 			pending_query: String::new(),
 			pending_since_ms: 0,
-			index_line: String::new(),
+			active_search: None,
+			focus_results: false,
 			bootstrapped: false,
-			context_row: None,
 			mode: Mode::Search,
 			du_generation: 0,
 			history: history::History::load(20),
@@ -420,15 +343,11 @@ impl App {
 
 		let app = Self {
 			wnd,
-			menu_buttons,
 			txt_query,
-			btn_search,
+			btn_history,
 			list,
 			chips,
 			btn_du,
-			btn_up,
-			btn_rebuild,
-			btn_serve,
 			lbl_status,
 			lbl_index,
 			brush_bg: theme::solid(theme::BG) as isize,
@@ -455,7 +374,7 @@ impl App {
 			st.search.set_limit(limit);
 		}
 
-		app.events();
+		app.events(dark);
 		app.wnd.run_main(None)
 	}
 
@@ -466,53 +385,23 @@ impl App {
 			.map(|(i, (label, _, _))| {
 				gui::CheckBox::new(wnd, gui::CheckBoxOpts {
 					text: label,
-					// Everything 式：筛选 chip 横排在搜索框下方。
-					position: gui::dpi(PAD + i as i32 * 70, PAD + MENU_H + 32),
+					position: gui::dpi(PAD + [0, 59, 132, 191, 264, 338][i], 36),
 					size: gui::dpi(66, 24),
-					// PUSHLIKE：AutoCheckBox 呈现为可按下的按钮，按下态 = 该条件已启用。
-					control_style: co::BS::AUTOCHECKBOX | co::BS::PUSHLIKE,
+					control_style: co::BS::AUTOCHECKBOX,
 					..Default::default()
 				})
 			})
 			.collect()
 	}
 
-	/// 弹出第 index 个下拉菜单（owner-draw，配色由 WM_DRAWITEM 处理）。
-	fn show_menu(&self, index: usize) {
-		let Ok(mut popup) = menu::build_popup_at(index) else {
-			return;
-		};
-		let Some(btn) = self.menu_buttons.get(index) else {
-			return;
-		};
-		let Ok(rc) = btn.hwnd().GetWindowRect() else {
-			let _ = popup.DestroyMenu();
-			return;
-		};
-		let pt = w::POINT { x: rc.left, y: rc.bottom };
-		let _ = popup.track_popup_menu_at_point(pt, self.wnd.hwnd(), self.wnd.hwnd());
-		let _ = popup.DestroyMenu();
-	}
-
-	fn events(&self) {
-		self.btn_search.on().bn_clicked({
+	fn events(&self, dark: bool) {
+		self.btn_history.on().bn_clicked({
 			let app = self.clone();
 			move || {
-				app.trigger_search_now();
+				app.show_history_menu();
 				Ok(())
 			}
 		});
-
-		for (i, btn) in self.menu_buttons.iter().enumerate() {
-			btn.on().bn_clicked({
-				let app = self.clone();
-				move || {
-					app.show_menu(i);
-					Ok(())
-				}
-			});
-		}
-
 		self.txt_query.on().en_change({
 			let app = self.clone();
 			move || {
@@ -535,31 +424,8 @@ impl App {
 		self.btn_du.on().bn_clicked({
 			let app = self.clone();
 			move || {
-				app.analyze_selection();
-				Ok(())
-			}
-		});
-
-		self.btn_up.on().bn_clicked({
-			let app = self.clone();
-			move || {
-				app.du_up();
-				Ok(())
-			}
-		});
-
-		self.btn_rebuild.on().bn_clicked({
-			let app = self.clone();
-			move || {
-				app.rebuild_index();
-				Ok(())
-			}
-		});
-
-		self.btn_serve.on().bn_clicked({
-			let app = self.clone();
-			move || {
-				app.start_serve();
+				let search = matches!(app.state.borrow().mode, Mode::Search);
+				if search { app.analyze_selection(); } else { app.du_up(); }
 				Ok(())
 			}
 		});
@@ -587,10 +453,36 @@ impl App {
 			}
 		});
 
+		self.txt_query.on_subclass().wm(co::WM::KEYDOWN, {
+			let app = self.clone();
+			move |p| {
+				if p.wparam == co::VK::DOWN.raw() as usize && plain_key() {
+					app.focus_first_result();
+					return Ok(0);
+				}
+				Ok(unsafe { app.txt_query.hwnd().DefSubclassProc(p) })
+			}
+		});
+
+		self.list.on_subclass().wm(co::WM::KEYDOWN, {
+			let app = self.clone();
+			move |p| {
+				if p.wparam == co::VK::UP.raw() as usize && plain_key()
+					&& app.list.items().focused().is_none_or(|it| it.index() == 0)
+				{
+					app.focus_query(false);
+					return Ok(0);
+				}
+				Ok(unsafe { app.list.hwnd().DefSubclassProc(p) })
+			}
+		});
+
 		self.list.on().lvn_item_activate({
 			let app = self.clone();
 			move |p: &w::NMITEMACTIVATE| {
-				app.on_item_activate(p.iItem as usize);
+				if let Some(index) = app.row_at(p.iItem) {
+					app.activate(index);
+				}
 				Ok(())
 			}
 		});
@@ -598,19 +490,10 @@ impl App {
 		self.list.on().lvn_key_down({
 			let app = self.clone();
 			move |p: &w::NMLVKEYDOWN| {
-				let ctrl = w::GetKeyState(co::VK::CONTROL).0;
-				if ctrl && p.wVKey == unsafe { co::VK::from_raw(0x43) } {
-					app.copy_focused_path();
-				} else if ctrl && p.wVKey == unsafe { co::VK::from_raw(0x48) } {
-					app.show_history_menu(); // Ctrl+H：最近查询（菜单栏的「搜索 → 最近查询」同一入口）
-				} else if p.wVKey == co::VK::RETURN {
-					if let Some(idx) = app.focused_index() {
-						app.on_item_activate(idx);
-					}
+				if w::GetKeyState(co::VK::CONTROL).0 && p.wVKey == co::VK::CHAR_C {
+					app.act_copy(menu::CMD_COPY_PATH);
 				} else if p.wVKey == co::VK::BACK {
 					app.du_up();
-				} else if p.wVKey == co::VK::ESCAPE {
-					app.exit_du();
 				}
 				Ok(())
 			}
@@ -633,49 +516,44 @@ impl App {
 			}
 		});
 
+		self.wnd.on().wm_command_acc_menu(CMD_FOCUS_SEARCH, {
+			let app = self.clone();
+			move || {
+				app.focus_query(true);
+				Ok(())
+			}
+		});
+
 		self.wnd.on().wm_command_acc_menu(CMD_ENTER_KEY, {
 			let app = self.clone();
 			move || {
-				let in_edit = w::HWND::GetFocus()
-					.map(|h| h == *app.txt_query.hwnd())
-					.unwrap_or(false);
-				if in_edit {
-					app.trigger_search_now(); // 输入框回车：跳过防抖立即搜索
-				} else if let Some(idx) = app.focused_index() {
-					app.on_item_activate(idx); // 结果表回车：打开/下钻（与原来一致）
+				if let Some(focus) = w::HWND::GetFocus() {
+					if focus == *app.txt_query.hwnd() {
+						app.trigger_search_now();
+					} else if focus == *app.list.hwnd() {
+						if let Some(index) = app.focused_index() {
+							app.activate(index);
+						}
+					} else {
+						// 仅剩按钮和复选框，回车应当执行聚焦控件的命令。
+						unsafe { focus.SendMessage(w::msg::BmClick {}); }
+					}
 				}
 				Ok(())
 			}
 		});
 
-		for id in CONTEXT_MENU_IDS {
-			self.wnd.on().wm_command_acc_menu(id, {
-				let app = self.clone();
-				move || {
-					app.menu_command(id);
-					Ok(())
-				}
-			});
-		}
-
-		// 深色：表头文字用自绘 HDC 文字色（控件主题只换背景，不换表头字色）。
-		if let Some(header) = self.list.header() {
-			header.on().nm_custom_draw(|p| {
-				use winsafe::co::{CDDS, CDRF};
-				if p.dwDrawStage == CDDS::PREPAINT {
-					return Ok(CDRF::NOTIFYITEMDRAW);
-				}
-				if p.dwDrawStage == CDDS::ITEMPREPAINT {
-					unsafe {
-						use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-						SetTextColor(p.hdc.ptr(), theme::FG_DIM);
-						SetBkColor(p.hdc.ptr(), theme::BG);
-					}
-					return Ok(CDRF::NEWFONT);
-				}
-				Ok(CDRF::DODEFAULT)
-			});
-		}
+		self.wnd.on().wm_get_min_max_info(|p| {
+			p.info.ptMinTrackSize = w::POINT { x: gui::dpi_x(544), y: gui::dpi_y(280) };
+			Ok(())
+		});
+		self.wnd.on().wm_size({
+			let app = self.clone();
+			move |_| {
+				app.layout();
+				Ok(())
+			}
+		});
 
 		self.list.on().lvn_column_click({
 			let app = self.clone();
@@ -685,123 +563,26 @@ impl App {
 			}
 		});
 
-		// 定时器必须在窗口真正创建之后才能设置：run_main 之前 hwnd 还是 NULL，
-		// 此时 SetTimer(NULL, ..) 会把定时器绑到线程而非窗口，WM_TIMER 永远到不了窗口过程。
-		// owner-draw 下拉菜单：度量与绘制（Win10 系统菜单不支持深色，必须自绘）。
-		self.wnd.on().wm(unsafe { co::WM::from_raw(0x002C) }, |p| {
-			unsafe {
-				let mis = &mut *(p.lparam as *mut MeasureItemStruct);
-				if mis.ctl_type == 1 {
-					mis.item_width = 220;
-					mis.item_height = 26;
-				}
-			}
-			Ok(1)
-		});
-
-		self.wnd.on().wm(unsafe { co::WM::from_raw(0x002B) }, |p| {
-			unsafe {
-				use windows_sys::Win32::Graphics::Gdi::{
-					DrawTextW, FillRect, SetBkMode, SetTextColor,
-				};
-				let dis = &mut *(p.lparam as *mut w::DRAWITEMSTRUCT);
-				if dis.CtlType == co::ODT::MENU {
-					// winsafe 的 RECT 与 windows-sys 的是不同类型，需逐字段转换。
-					let mut rc = windows_sys::Win32::Foundation::RECT {
-						left: dis.rcItem.left,
-						top: dis.rcItem.top,
-						right: dis.rcItem.right,
-						bottom: dis.rcItem.bottom,
-					};
-					let bg = theme::solid(theme::LIST_BG);
-					FillRect(dis.hDC.ptr(), &rc, bg);
-					if dis.itemID != u32::MAX && dis.itemData != 0 {
-						if dis.itemState.raw() & co::ODS::SELECTED.raw() != 0 {
-							let sel = theme::solid(theme::SELECT);
-							FillRect(dis.hDC.ptr(), &rc, sel);
-						}
-						rc.left += 12;
-						SetBkMode(dis.hDC.ptr(), 1);
-						SetTextColor(dis.hDC.ptr(), theme::FG);
-						DrawTextW(dis.hDC.ptr(), dis.itemData as *const u16, -1, &mut rc, 0x0024);
-					}
-				}
-			}
-			Ok(1)
-		});
-
-		// 深色：编辑框与标签的底色/文字色（控件主题不覆盖这两项）。
-		self.wnd.on().wm_ctl_color_edit({
-			let app = self.clone();
-			move |p: w::msg::WmCtlColorEdit| {
-				unsafe {
-					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::FG);
-					SetBkColor(p.hdc.ptr(), theme::EDIT_BG);
-				}
-				Ok(unsafe { w::HBRUSH::from_ptr(app.brush_edit as *mut std::ffi::c_void) })
-			}
-		});
-
-		self.wnd.on().wm_ctl_color_static({
-			let app = self.clone();
-			move |p: w::msg::WmCtlColorStatic| {
-				unsafe {
-					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::FG_DIM);
-					SetBkColor(p.hdc.ptr(), theme::BG);
-				}
-				Ok(unsafe { w::HBRUSH::from_ptr(app.brush_bg as *mut std::ffi::c_void) })
-			}
-		});
-
+		if dark {
+			self.dark_events();
+		}
 		self.wnd.on().wm_create({
 			let app = self.clone();
 			move |_p: w::msg::WmCreate| -> w::AnyResult<i32> {
-				let wnd_raw = app.wnd.hwnd().ptr();
-				theme::apply_window(wnd_raw);
-				theme::apply_control(app.list.hwnd().ptr(), "DarkMode_ItemsView");
-				if let Some(header) = app.list.header() {
-					theme::apply_control(header.hwnd().ptr(), "DarkMode_ItemsView");
-				}
-				// 列表内部滚动条是独立子窗口，主题不自动继承，单独刷一次。
-				unsafe {
-					use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowLongW};
-					let mut child = FindWindowExW(app.list.hwnd().ptr(), std::ptr::null_mut(), w::WString::from_str("ScrollBar").as_ptr(), std::ptr::null());
-					while !child.is_null() {
-						theme::apply_control(child, "DarkMode_Explorer");
-						let style = GetWindowLongW(child, -16);
-						if style & 0x0000_0001 != 0 {
-							theme::apply_control(child, "DarkMode_Explorer");
-						}
-						child = FindWindowExW(app.list.hwnd().ptr(), child, w::WString::from_str("ScrollBar").as_ptr(), std::ptr::null());
-					}
-				}
-				theme::apply_control(app.txt_query.hwnd().ptr(), "DarkMode_Explorer");
-				for b in [
-					&app.btn_search,
-					&app.btn_du,
-					&app.btn_up,
-					&app.btn_rebuild,
-					&app.btn_serve,
-				] {
-					theme::apply_control(b.hwnd().ptr(), "DarkMode_Explorer");
-				}
-				for c in &app.chips {
-					theme::apply_control(c.hwnd().ptr(), "DarkMode_Explorer");
-				}
-				// 列表背景/文字色不在主题覆盖范围内，需显式设定。
 				use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-				const LVM_SETBKCOLOR: u32 = 0x1000 + 1;
-				const LVM_SETTEXTCOLOR: u32 = 0x1000 + 36;
-				const LVM_SETTEXTBKCOLOR: u32 = 0x1000 + 38;
-				const LVM_SETIMAGELIST: u32 = 0x1000 + 3;
-				const LVSIL_SMALL: usize = 1;
+				const LVM_SETIMAGELIST: u32 = 0x1003;
+				const EM_SETCUEBANNER: u32 = 0x1501;
+				const EM_SETMARGINS: u32 = 0x00d3;
+				if dark {
+					app.apply_dark_theme();
+				} else {
+					theme::apply_control(app.list.hwnd().ptr(), "Explorer");
+				}
+				let hint = w::WString::from_str("搜索文件和文件夹");
 				unsafe {
-					SendMessageW(app.list.hwnd().ptr(), LVM_SETBKCOLOR, 0, theme::LIST_BG as isize);
-					SendMessageW(app.list.hwnd().ptr(), LVM_SETTEXTCOLOR, 0, theme::FG as isize);
-					SendMessageW(app.list.hwnd().ptr(), LVM_SETTEXTBKCOLOR, 0, theme::LIST_BG as isize);
-					SendMessageW(app.list.hwnd().ptr(), LVM_SETIMAGELIST, LVSIL_SMALL, app.icon_list);
+					SendMessageW(app.list.hwnd().ptr(), LVM_SETIMAGELIST, 1, app.icon_list);
+					SendMessageW(app.txt_query.hwnd().ptr(), EM_SETCUEBANNER, 1, hint.as_ptr() as isize);
+					SendMessageW(app.txt_query.hwnd().ptr(), EM_SETMARGINS, 3, gui::dpi_x(5) as isize * 0x10001);
 				}
 				app.start_timers();
 				Ok(0)
@@ -825,9 +606,79 @@ impl App {
 		});
 	}
 
-	// ---------------- 搜索流程 ----------------
+	fn dark_events(&self) {
+		self.wnd.on().wm_ctl_color_edit({
+			let app = self.clone();
+			move |p| {
+				unsafe {
+					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+					SetTextColor(p.hdc.ptr(), theme::FG);
+					SetBkColor(p.hdc.ptr(), theme::EDIT_BG);
+					Ok(w::HBRUSH::from_ptr(app.brush_edit as *mut _))
+				}
+			}
+		});
+		self.wnd.on().wm_ctl_color_static({
+			let app = self.clone();
+			move |p| {
+				unsafe {
+					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+					SetTextColor(p.hdc.ptr(), theme::FG_DIM);
+					SetBkColor(p.hdc.ptr(), theme::BG);
+					Ok(w::HBRUSH::from_ptr(app.brush_bg as *mut _))
+				}
+			}
+		});
+	}
 
-	/// 快捷 chip：把 term 追加到查询串末尾并立即搜索。
+	fn apply_dark_theme(&self) {
+		use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+		theme::apply_window(self.wnd.hwnd().ptr());
+		theme::apply_control(self.list.hwnd().ptr(), "DarkMode_Explorer");
+		if let Some(header) = self.list.header() {
+			theme::apply_control(header.hwnd().ptr(), "DarkMode_ItemsView");
+		}
+		for control in [self.txt_query.hwnd(), self.btn_history.hwnd(), self.btn_du.hwnd()] {
+			theme::apply_control(control.ptr(), "DarkMode_Explorer");
+		}
+		for chip in &self.chips {
+			theme::apply_control(chip.hwnd().ptr(), "DarkMode_Explorer");
+		}
+		const LVM_SETBKCOLOR: u32 = 0x1001;
+		const LVM_SETTEXTCOLOR: u32 = 0x1024;
+		const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
+		unsafe {
+			SendMessageW(self.list.hwnd().ptr(), LVM_SETBKCOLOR, 0, theme::LIST_BG as isize);
+			SendMessageW(self.list.hwnd().ptr(), LVM_SETTEXTCOLOR, 0, theme::FG as isize);
+			SendMessageW(self.list.hwnd().ptr(), LVM_SETTEXTBKCOLOR, 0, theme::LIST_BG as isize);
+		}
+	}
+
+	fn focus_query(&self, select_all: bool) {
+		self.state.borrow_mut().focus_results = false;
+		self.txt_query.hwnd().SetFocus();
+		if select_all {
+			self.txt_query.set_selection(0, -1);
+		}
+	}
+
+	fn focus_first_result(&self) {
+		let mut st = self.state.borrow_mut();
+		if st.pending_since_ms != 0 || st.active_search.is_some() {
+			st.focus_results = true;
+			return;
+		}
+		drop(st);
+		if self.list.items().count() > 0 {
+			let row = self.list.items().get(0);
+			let _ = self.list.items().select_all(false);
+			let _ = row.select(true);
+			let _ = row.focus();
+			let _ = row.ensure_visible();
+			self.list.hwnd().SetFocus();
+		}
+	}
+
 	/// 应用/取消一个快捷筛选 chip。
 	///
 	/// 语义是**开关**而非追加：已存在则移除；不存在则加入，并先剔除同组互斥项。
@@ -855,7 +706,8 @@ impl App {
 
 		let next = tokens.join(" ");
 		let _ = self.txt_query.set_text(&next);
-		self.sync_chip_states();
+		self.focus_query(false);
+		self.txt_query.set_selection(-1, -1);
 		self.trigger_search_now();
 	}
 
@@ -898,12 +750,17 @@ impl App {
 		let text = self.txt_query.text().unwrap_or_default();
 		{
 			let mut st = self.state.borrow_mut();
+			st.active_search = None;
+			st.focus_results = false;
+			st.pending_since_ms = if text.trim().is_empty() { 0 } else { query::now_ms() };
 			st.pending_query = text;
-			st.pending_since_ms = query::now_ms();
 		}
 		self.sync_chip_states();
-		// 拉起泵，直到防抖到期并处理完（pump 空闲时自行 KillTimer）。
-		let _ = self.wnd.hwnd().SetTimer(TIMER_PUMP, TIMER_PUMP_MS, None);
+		if self.state.borrow().pending_since_ms == 0 {
+			self.clear_results();
+		} else {
+			let _ = self.wnd.hwnd().SetTimer(TIMER_PUMP, TIMER_PUMP_MS, None);
+		}
 	}
 
 	/// 立即搜索（按钮 / Enter）。
@@ -922,10 +779,15 @@ impl App {
 			self.clear_results();
 			return;
 		}
-		self.state.borrow_mut().history.push(query);
-		self.state.borrow_mut().mode = Mode::Search;
-		self.set_status(&format!("搜索中… {query}"));
-		let req = self.state.borrow_mut().search.begin(query);
+		self.search_view();
+		let req = {
+			let mut st = self.state.borrow_mut();
+			st.history.push(query);
+			let req = st.search.begin(query);
+			st.active_search = Some(req.generation);
+			req
+		};
+		self.set_status("正在搜索…");
 		let tx = self.tx.clone();
 		let client = self.client.clone();
 		let hwnd_raw = self.wnd.hwnd().ptr() as isize;
@@ -939,39 +801,26 @@ impl App {
 		});
 	}
 
-	/// 当前操作目标（路径, 是否目录）：优先聚焦行，其次右键记录行，最后首行。
-	fn target_path(&self) -> Option<(String, bool)> {
-		let idx = {
-			let focused = self.list.items().focused().map(|it| {
-				let d = it.data();
-				*d.borrow()
-			});
-			let st = self.state.borrow();
-			focused
-				.or(st.context_row)
-				.or_else(|| if st.hits.is_empty() { None } else { Some(0) })?
+	fn open_result(&self, index: usize, reveal: bool) {
+		let Some(path) = self.selected_path(index) else { return };
+		let result = if reveal {
+			actions::reveal_in_explorer(&path)
+		} else {
+			actions::open_file(&path)
 		};
-		let st = self.state.borrow();
-		let h = st.hits.get(idx)?;
-		Some((h.path.clone(), h.is_dir))
+		if let Err(e) = result {
+			self.set_status(&format!("{}失败：{e}", if reveal { "定位" } else { "打开" }));
+		}
 	}
 
 	/// 菜单栏与右键菜单共用的命令分派。
 	fn menu_command(&self, id: u16) {
 		match id {
 			menu::CMD_OPEN | menu::CMD_REVEAL => {
-				let Some((path, is_dir)) = self.target_path() else {
-					self.set_status("请先选中一行");
-					return;
-				};
-				let out = if id == menu::CMD_OPEN && !is_dir {
-					actions::open_file(&path).map_err(|e| e.to_string())
+				if let Some(index) = self.focused_index() {
+					self.open_result(index, id == menu::CMD_REVEAL);
 				} else {
-					actions::reveal_in_explorer(&path).map_err(|e| e.to_string())
-				};
-				match out {
-					Ok(()) => self.set_status(&format!("{}：{path}", menu::command_label(id))),
-					Err(e) => self.set_status(&format!("操作失败：{e}")),
+					self.set_status("请先选择文件或文件夹");
 				}
 			}
 			menu::CMD_COPY_PATH | menu::CMD_COPY_NAME | menu::CMD_COPY_DIR => self.act_copy(id),
@@ -982,7 +831,11 @@ impl App {
 			menu::CMD_RESCAN => self.rescan_index(),
 			menu::CMD_START_SERVE => self.start_serve(),
 			menu::CMD_OPEN_CONFIG_DIR => self.open_config_dir(),
-			menu::CMD_CLEAR => self.clear_results(),
+			menu::CMD_CLEAR => {
+				let _ = self.txt_query.set_text("");
+				self.clear_results();
+				self.focus_query(false);
+			}
 			menu::CMD_SEARCH_NOW => self.trigger_search_now(),
 			menu::CMD_ABOUT => self.show_about(),
 			menu::CMD_EXIT => {
@@ -994,17 +847,22 @@ impl App {
 	}
 
 	fn act_copy(&self, id: u16) {
-		let Some((path, _)) = self.target_path() else {
-			self.set_status("请先选中一行");
+		let st = self.state.borrow();
+		let paths: Vec<_> = self.list.items().iter_selected().filter_map(|row| {
+			let index = *row.data().borrow();
+			let path = &st.hits.get(index)?.path;
+			Some(match id {
+				menu::CMD_COPY_NAME => format::file_name(path),
+				menu::CMD_COPY_DIR => format::parent_dir(path),
+				_ => path.as_str(),
+			})
+		}).collect();
+		if paths.is_empty() {
+			self.set_status("请先选择文件或文件夹");
 			return;
-		};
-		let text = match id {
-			menu::CMD_COPY_NAME => format::file_name(&path).to_string(),
-			menu::CMD_COPY_DIR => format::parent_dir(&path).to_string(),
-			_ => path.clone(),
-		};
-		match actions::copy_to_clipboard(&text) {
-			Ok(()) => self.set_status(&format!("已复制：{text}")),
+		}
+		match actions::copy_to_clipboard(&paths.join("\r\n")) {
+			Ok(()) => self.set_status(&format!("{} · 已复制 {} 项", menu::command_label(id), paths.len())),
 			Err(e) => self.set_status(&format!("复制失败：{e}")),
 		}
 	}
@@ -1056,7 +914,8 @@ impl App {
 			   dm:thisweek      修改时间\n\
 			   parent:D:\\proj  该目录子树\n\
 			   !hidden:true     取反\n\n\
-			 快捷键：Enter 打开/下钻 · Ctrl+C 复制路径 · Ctrl+H 最近查询\n\
+			 快捷键：Ctrl+F 搜索 · Ctrl+H 最近查询 · Ctrl+C 复制路径\n\
+			         Enter 打开或下钻 · Ctrl+Enter 定位\n\
 			         Backspace 返回上级 · Esc 退出占用视图\n\n\
 			 配置：{}\n历史：{}",
 			config::Config::path().display(),
@@ -1122,9 +981,14 @@ impl App {
 			let mut st = self.state.borrow_mut();
 			st.du_generation = st.du_generation.wrapping_add(1);
 			st.mode = Mode::Du { root: root.clone() };
+			st.pending_since_ms = 0;
+			st.active_search = None;
+			st.focus_results = false;
 			st.du_generation
 		};
-		let _ = self.btn_up.hwnd().EnableWindow(true);
+		let _ = self.btn_du.hwnd().SetWindowText("返回上级");
+		self.clear_rows();
+		self.update_sort_arrow();
 		let _ = self.wnd.hwnd().SetWindowText(&format!("{TITLE_BASE} - 占用分析"));
 		self.set_status(&format!("正在分析占用：{root} …"));
 		let tx = self.tx.clone();
@@ -1153,18 +1017,23 @@ impl App {
 		}
 	}
 
-	/// 退出占用视图，回到搜索模式（查询框内容不动）。
-	fn exit_du(&self) {
-		if matches!(self.state.borrow().mode, Mode::Search) {
-			return;
+	fn search_view(&self) {
+		if matches!(self.state.borrow().mode, Mode::Du { .. }) {
+			self.state.borrow_mut().mode = Mode::Search;
+			let _ = self.btn_du.hwnd().SetWindowText("占用分析");
+			let _ = self.wnd.hwnd().SetWindowText(TITLE_BASE);
+			self.set_column_titles(SEARCH_TITLES);
+			self.update_sort_arrow();
+			self.clear_rows();
 		}
-		self.state.borrow_mut().mode = Mode::Search;
-		let _ = self.btn_up.hwnd().EnableWindow(false);
-		// 即使查询框为空（此时 trigger_search_now 会走 clear_results 提前返回，不经过 render），
-		// 也要把标题与列头切回搜索态 —— 否则退出占用视图后界面外观停在占用模式（R3-D1）。
-		let _ = self.wnd.hwnd().SetWindowText(TITLE_BASE);
-		self.set_column_titles(["名称", "所在目录", "大小", "修改时间", "类型"]);
-		self.trigger_search_now();
+	}
+
+	fn exit_du(&self) {
+		if matches!(self.state.borrow().mode, Mode::Du { .. }) {
+			self.search_view();
+			self.trigger_search_now();
+		}
+		self.focus_query(true);
 	}
 
 	/// 对「选中行的目录」做占用分析：选中的是目录就用它，是文件就用它所在目录；无选中则提示。
@@ -1230,16 +1099,27 @@ impl App {
 		));
 	}
 
-	fn clear_results(&self) {
+	fn clear_rows(&self) {
 		let _ = self.list.items().delete_all();
 		self.state.borrow_mut().hits.clear();
+	}
+
+	fn clear_results(&self) {
+		self.search_view();
+		{
+			let mut st = self.state.borrow_mut();
+			st.active_search = None;
+			st.pending_since_ms = 0;
+			st.focus_results = false;
+		}
+		self.clear_rows();
 		self.set_status("就绪");
 	}
 
 	fn start_timers(&self) {
 		// 泵按「空闲低频 + 按需加速」运行：空闲 5Hz 兜底，输入防抖期间 40ms，
 		// 后台回包时 wake_pump 拉到 1ms 立即处理。常驻 25Hz 空泵实测占 0.94% 单核。
-		let _ = self.wnd.hwnd().SetTimer(TIMER_PUMP, TIMER_IDLE_MS, None);
+		let _ = self.wnd.hwnd().SetTimer(TIMER_PUMP, 1, None);
 		let _ = self.wnd.hwnd().SetTimer(TIMER_STATS, TIMER_STATS_MS, None);
 	}
 
@@ -1257,16 +1137,14 @@ impl App {
 				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
 			);
 		}
-		let _ = self.btn_up.hwnd().EnableWindow(false);
 		self.refresh_index_info();
 		self.update_sort_arrow();
-		self.layout_columns();
-		let initial = self.state.borrow().cfg.last_query.clone();
-		if !initial.is_empty() {
-			let _ = self.txt_query.set_text(&initial);
-			self.on_query_changed();
+		self.layout();
+		if !cfg.last_query.is_empty() && self.txt_query.text().is_ok_and(|s| s.is_empty()) {
+			let _ = self.txt_query.set_text(&cfg.last_query);
+			self.trigger_search_now();
 		}
-		self.sync_chip_states();
+		self.focus_query(true);
 	}
 
 	/// WM_TIMER：消费后台消息 + 防抖到期发起搜索。
@@ -1320,16 +1198,30 @@ impl App {
 	fn handle(&self, msg: TaskMsg) {
 		match msg {
 			TaskMsg::Search { generation, result } => {
-				if !self.state.borrow().search.accept(generation) {
-					return; // 过期响应：输入已变化，丢弃
-				}
+				let focus = {
+					let mut st = self.state.borrow_mut();
+					if st.active_search != Some(generation) || !st.search.accept(generation) {
+						return;
+					}
+					st.active_search = None;
+					std::mem::take(&mut st.focus_results)
+				};
 				match result {
-					Ok(res) => self.render(&res),
-					Err(e) => self.set_status(&format!("请求失败：{e}（fer serve 是否在运行？）")),
+					Ok(res) => {
+						self.render(res);
+						if focus && w::HWND::GetFocus().is_some_and(|h| h == *self.txt_query.hwnd()) {
+							self.focus_first_result();
+						}
+					}
+					Err(e) => {
+						self.clear_rows();
+						self.set_status(&format!("请求失败：{e}"));
+					}
 				}
 			}
 			TaskMsg::Du { generation, result } => {
-				if generation != self.state.borrow().du_generation {
+				if !matches!(self.state.borrow().mode, Mode::Du { .. })
+					|| generation != self.state.borrow().du_generation {
 					return; // 过期占用响应（用户已切换目录）
 				}
 				match result {
@@ -1342,11 +1234,7 @@ impl App {
 				self.refresh_index_info();
 			}
 			TaskMsg::IndexInfo(line) => {
-				self.state.borrow_mut().index_line = line.clone();
-				// serve 在线时「启动服务」无意义，置灰避免重复拉起。
-				let online = !line.starts_with("serve 未连接");
-				let _ = self.btn_serve.hwnd().EnableWindow(!online);
-				let _ = self.lbl_index.set_text_and_resize(&line);
+				let _ = self.lbl_index.hwnd().SetWindowText(&line);
 			}
 		}
 	}
@@ -1372,31 +1260,45 @@ impl App {
 		idx
 	}
 
-	/// 让「所在目录」列吃掉除固定列以外的全部宽度，避免右侧留下一条空白带。
-	fn layout_columns(&self) {
-		let Ok(rc) = self.list.hwnd().GetClientRect() else {
+	fn layout(&self) {
+		let Ok(rc) = self.wnd.hwnd().GetClientRect() else { return };
+		if rc.right == 0 || self.list.hwnd().ptr().is_null() {
 			return;
-		};
-		let total_w = rc.right - rc.left;
-		// 名称 / 大小 / 修改时间 / 类型 固定；-24 给垂直滚动条留位。
-		let fixed = gui::dpi_x(300) + gui::dpi_x(80) + gui::dpi_x(130) + gui::dpi_x(60) + 24;
-		let dir_w = (total_w - fixed).max(gui::dpi_x(180));
-		if let Ok(cols) = self.list.cols().iter() {
-			let v: Vec<_> = cols.collect();
-			if let Some(col) = v.get(1) {
-				let _ = col.set_width(dir_w);
-			}
+		}
+		let pad = gui::dpi_x(PAD);
+		let split = (rc.right / 2).max(rc.right - gui::dpi_x(380));
+		let height = gui::dpi_y(STATUS_H);
+		for (label, left, right) in [
+			(&self.lbl_status, pad, split - pad),
+			(&self.lbl_index, split, rc.right - pad),
+		] {
+			let _ = label.hwnd().SetWindowPos(
+				w::HwndPlace::None,
+				w::POINT { x: left, y: rc.bottom - height },
+				w::SIZE { cx: right - left, cy: height },
+				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+			);
+		}
+		self.layout_columns();
+	}
+
+	fn layout_columns(&self) {
+		let Ok(rc) = self.list.hwnd().GetClientRect() else { return };
+		let Ok(cols) = self.list.cols().iter() else { return };
+		let fixed: i32 = cols.filter(|col| col.index() != 1)
+			.filter_map(|col| col.width().ok()).map(|w| w as i32).sum();
+		let width = (rc.right - fixed).max(gui::dpi_x(160));
+		let dir = self.list.cols().get(1);
+		if dir.width().ok() != Some(width as u32) {
+			let _ = dir.set_width(width);
 		}
 	}
 
-	fn render(&self, res: &SearchResult) {
-		self.layout_columns();
-		let _ = self.wnd.hwnd().SetWindowText(TITLE_BASE);
-		self.set_column_titles(["名称", "所在目录", "大小", "修改时间", "类型"]);
+	fn render(&self, res: SearchResult) {
 		self.list.set_redraw(false);
 		let _ = self.list.items().delete_all();
 		let mut shown = 0usize;
-		for hit in &res.hits {
+		for (index, hit) in res.hits.iter().enumerate() {
 			let name = format::file_name(&hit.path).to_string();
 			// 名称已含路径最后一段；这里只放所在目录，避免两列重复且都被截断。
 			let dir = format::parent_of(&hit.path).unwrap_or_default();
@@ -1413,28 +1315,26 @@ impl App {
 			};
 			let icon = self.icon_for(&kind, &hit.path, hit.is_dir);
 			let icon_opt = if icon >= 0 { Some(icon as u32) } else { None };
-			if self.list.items().add(&[name, dir, size, mtime, kind], icon_opt, shown).is_ok() {
+			if self.list.items().add(&[name, dir, size, mtime, kind], icon_opt, index).is_ok() {
 				shown += 1;
 			}
 		}
 		self.list.set_redraw(true);
-		self.state.borrow_mut().hits = res.hits.clone();
+		self.state.borrow_mut().hits = res.hits;
+		self.layout_columns();
 
 		let status = match &res.error {
 			Some(err) => format!("查询出错：{err}"),
-			None => format!(
-				"命中 {} 条（显示 {}）· 引擎 {} ms",
-				format::human_count(res.total),
-				shown,
-				res.took_ms,
-			),
+			None if shown == 0 && res.total == 0 => "没有匹配的文件或文件夹".to_string(),
+			None if shown == res.total as usize => format!("{} 个对象  ·  {} ms", format::human_count(res.total), res.took_ms),
+			None => format!("{} 个对象（显示 {}）  ·  {} ms", format::human_count(res.total), shown, res.took_ms),
 		};
 		self.set_status(&status);
 		self.update_sort_arrow();
 	}
 
 	fn set_status(&self, text: &str) {
-		let _ = self.lbl_status.set_text_and_resize(text);
+		let _ = self.lbl_status.hwnd().SetWindowText(text);
 	}
 
 	// ---------------- 行交互 ----------------
@@ -1447,60 +1347,36 @@ impl App {
 		Some(idx)
 	}
 
-	/// Ctrl+C：复制聚焦行的完整路径。
-	fn copy_focused_path(&self) {
-		let Some(idx) = self.focused_index() else {
-			return;
-		};
-		let Some(path) = self.selected_path(idx) else {
-			return;
-		};
-		match actions::copy_to_clipboard(&path) {
-			Ok(()) => self.set_status(&format!("已复制路径：{path}")),
-			Err(e) => self.set_status(&format!("复制失败：{e}")),
-		}
-	}
-
 	fn selected_path(&self, index: usize) -> Option<String> {
 		let st = self.state.borrow();
 		st.hits.get(index).map(|h| h.path.clone())
 	}
 
-	fn on_item_activate(&self, index: usize) {
-		let Some(path) = self.selected_path(index) else {
-			return;
-		};
+	fn activate(&self, index: usize) {
 		if matches!(self.state.borrow().mode, Mode::Du { .. }) {
-			// 下钻该子目录（不再把子命令写回查询框）。
-			self.enter_du(&path);
-			return;
-		}
-		if let Err(e) = actions::reveal_in_explorer(&path) {
-			self.set_status(&format!("定位失败：{e}"));
+			if let Some(path) = self.selected_path(index) {
+				self.enter_du(&path);
+			}
+		} else {
+			self.open_result(index, false);
 		}
 	}
 
-	/// 视图行号 -> 结果序号：用行负载（lParam）反查，避免 add 失败导致行号与 hits 错位。
 	fn row_at(&self, view_index: i32) -> Option<usize> {
-		if view_index < 0 {
+		let index = u32::try_from(view_index).ok()?;
+		if index >= self.list.items().count() {
 			return None;
 		}
-		let item = self.list.items().iter().nth(view_index as usize)?;
-		let data = item.data();
-		let idx = *data.borrow();
-		Some(idx)
+		Some(*self.list.items().get(index).data().borrow())
 	}
 
-	/// 右键：记录目标行、选中它，然后弹出上下文菜单。
 	fn on_context_menu(&self, view_index: i32, pt: w::POINT) {
-		let Some(row) = self.row_at(view_index) else {
+		if self.row_at(view_index).is_none() {
 			return;
-		};
-		self.state.borrow_mut().context_row = Some(row);
-		if let Some(item) = self.list.items().iter().nth(view_index as usize) {
-			let _ = item.select(true);
-			_ = item.focus();
 		}
+		let item = self.list.items().get(view_index as u32);
+		let _ = item.select(true);
+		let _ = item.focus();
 		self.show_context_menu(pt);
 	}
 
@@ -1523,7 +1399,7 @@ impl App {
 			let _ = menu.AppendMenu(
 				co::MF::STRING,
 				w::IdMenu::Id(MENU_HISTORY_BASE + i as u16),
-				w::BmpPtrStr::Str(w::WString::from_str(&label)),
+				w::BmpPtrStr::Str(w::WString::from_str(label.replace('&', "&&"))),
 			);
 		}
 		let _ = menu.AppendMenu(co::MF::SEPARATOR, w::IdMenu::None, w::BmpPtrStr::None);
@@ -1532,10 +1408,10 @@ impl App {
 			w::IdMenu::Id(MENU_HISTORY_CLEAR),
 			w::BmpPtrStr::Str(w::WString::from_str("清除历史")),
 		);
-		if let Ok(pos) = w::GetCursorPos()
+		if let Ok(rc) = self.txt_query.hwnd().GetWindowRect()
 			&& let Ok(Some(cmd)) = menu.TrackPopupMenu(
 				co::TPM::RETURNCMD | co::TPM::LEFTBUTTON,
-				pos,
+				w::POINT { x: rc.left, y: rc.bottom },
 				self.wnd.hwnd(),
 			)
 		{
@@ -1550,6 +1426,7 @@ impl App {
 				let idx = (cmd - MENU_HISTORY_BASE as i32) as usize;
 				if let Some(q) = history.get(idx) {
 					let _ = self.txt_query.set_text(q);
+					self.focus_query(true);
 					self.trigger_search_now();
 				}
 			}
@@ -1562,10 +1439,10 @@ impl App {
 			return;
 		};
 		let items: [(u16, &str); 6] = [
-			(menu::CMD_OPEN, "打开"),
-			(menu::CMD_REVEAL, "在资源管理器中定位"),
+			(menu::CMD_OPEN, "打开\tEnter"),
+			(menu::CMD_REVEAL, "在资源管理器中定位\tCtrl+Enter"),
 			(menu::CMD_DU_ANALYZE, "分析此目录占用"),
-			(menu::CMD_COPY_PATH, "复制完整路径"),
+			(menu::CMD_COPY_PATH, "复制完整路径\tCtrl+C"),
 			(menu::CMD_COPY_NAME, "复制文件名"),
 			(menu::CMD_COPY_DIR, "复制所在目录"),
 		];
@@ -1584,6 +1461,9 @@ impl App {
 	}
 
 	fn on_column_click(&self, index: usize) {
+		if matches!(self.state.borrow().mode, Mode::Du { .. }) {
+			return;
+		}
 		let Some(key) = sort_from_column(index) else {
 			return;
 		};
@@ -1599,6 +1479,7 @@ impl App {
 	fn update_sort_arrow(&self) {
 		let (sort, desc) = self.state.borrow().search.sort();
 		let active = match sort {
+			_ if matches!(self.state.borrow().mode, Mode::Du { .. }) => None,
 			SortKey::Name => Some(0usize),
 			SortKey::Path => Some(1),
 			SortKey::Size => Some(2),
@@ -1646,7 +1527,9 @@ impl App {
 							if f.saturated { " · 已饱和" } else { "" },
 						));
 					}
-					out.push_str(&format!(" · {}", client.addr()));
+					if client.addr() != "127.0.0.1:19876" {
+						out.push_str(&format!(" · {}", client.addr()));
+					}
 					out
 				}
 				Err(_) => format!("serve 未连接（{}）", client.addr()),

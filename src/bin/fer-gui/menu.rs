@@ -7,14 +7,10 @@
 //!
 //! 菜单结构（助记符用 &）：
 //!   文件(&F)：打开 / 在资源管理器中定位 / --- / 退出
-//!   编辑(&E)：复制完整路径 / 复制文件名 / 复制所在目录 / --- / 清空结果
-//!   视图(&V)：搜索模式 / 占用分析（当前目录）/ 返回上一级
-//!   搜索(&S)：立即搜索 / --- / 重建索引 / 全量重扫 / 启动 fer serve
-//!   工具(&T)：打开配置目录 / --- / 关于
-//!
-//! 说明（与任务描述的差异，已同步 Lead）：冻结的命令 id 恰为 16 个，其中**没有** CMD_HELP，
-//! 因此「帮助」不单列菜单，用法说明并入 CMD_ABOUT（关于对话框/状态栏文案）；若确需独立的
-//! 「用法说明」菜单项，需要新增第 17 个 id 并同步修改 ALL_COMMANDS 的长度（契约变更）。
+//!   编辑(&E)：复制和清空搜索
+//!   视图(&V)：搜索与占用分析
+//!   搜索(&S)：立即搜索、最近搜索和索引管理
+//!   工具(&T)：配置目录和关于
 //!
 //! 句柄所有权：winsafe 的 HMENU **没有实现 Drop**，本模块不做自动销毁。
 //!   - 成功：返回的 HMENU 交给 main.rs 的 WindowMainOpts.menu 持有，窗口销毁时由系统一并销毁；
@@ -51,7 +47,7 @@ pub const CMD_RESCAN: u16 = 2010;
 pub const CMD_START_SERVE: u16 = 2011;
 /// 打开配置目录。
 pub const CMD_OPEN_CONFIG_DIR: u16 = 2012;
-/// 清空结果。
+/// 清空搜索。
 pub const CMD_CLEAR: u16 = 2013;
 /// 立即搜索。
 pub const CMD_SEARCH_NOW: u16 = 2014;
@@ -97,7 +93,7 @@ pub fn command_label(id: u16) -> &'static str {
 		CMD_RESCAN => "全量重扫",
 		CMD_START_SERVE => "启动 fer serve",
 		CMD_OPEN_CONFIG_DIR => "打开配置目录",
-		CMD_CLEAR => "清空结果",
+		CMD_CLEAR => "清空搜索",
 		CMD_SEARCH_NOW => "立即搜索",
 		CMD_ABOUT => "关于",
 		CMD_EXIT => "退出",
@@ -117,31 +113,31 @@ pub enum ItemDef {
 
 /// 文件(&F)。
 const FILE_ITEMS: &[ItemDef] = &[
-	ItemDef::Cmd("打开(&O)", CMD_OPEN),
-	ItemDef::Cmd("在资源管理器中定位(&R)", CMD_REVEAL),
+	ItemDef::Cmd("打开(&O)\tEnter", CMD_OPEN),
+	ItemDef::Cmd("在资源管理器中定位(&R)\tCtrl+Enter", CMD_REVEAL),
 	ItemDef::Sep,
 	ItemDef::Cmd("退出(&X)", CMD_EXIT),
 ];
 
 /// 编辑(&E)。
 const EDIT_ITEMS: &[ItemDef] = &[
-	ItemDef::Cmd("复制完整路径(&C)", CMD_COPY_PATH),
+	ItemDef::Cmd("复制完整路径(&C)\tCtrl+C", CMD_COPY_PATH),
 	ItemDef::Cmd("复制文件名(&N)", CMD_COPY_NAME),
 	ItemDef::Cmd("复制所在目录(&D)", CMD_COPY_DIR),
 	ItemDef::Sep,
-	ItemDef::Cmd("清空结果(&L)", CMD_CLEAR),
+	ItemDef::Cmd("清空搜索(&L)", CMD_CLEAR),
 ];
 
 /// 视图(&V)。
 const VIEW_ITEMS: &[ItemDef] = &[
-	ItemDef::Cmd("搜索模式(&M)", CMD_MODE_SEARCH),
+	ItemDef::Cmd("搜索模式(&M)\tEsc", CMD_MODE_SEARCH),
 	ItemDef::Cmd("占用分析（当前目录）(&A)", CMD_DU_ANALYZE),
-	ItemDef::Cmd("返回上一级(&U)", CMD_DU_UP),
+	ItemDef::Cmd("返回上一级(&U)\tBackspace", CMD_DU_UP),
 ];
 
 /// 搜索(&S)。
 const SEARCH_ITEMS: &[ItemDef] = &[
-	ItemDef::Cmd("立即搜索(&G)", CMD_SEARCH_NOW),
+	ItemDef::Cmd("立即搜索(&G)\tF5", CMD_SEARCH_NOW),
 	ItemDef::Sep,
 	ItemDef::Cmd("重建索引(&B)", CMD_REBUILD),
 	ItemDef::Cmd("全量重扫(&R)", CMD_RESCAN),
@@ -164,19 +160,9 @@ pub const MENUS: [(&str, &[ItemDef]); 5] = [
 	("工具(&T)", TOOLS_ITEMS),
 ];
 
-/// 按序号构建单个下拉菜单（自绘菜单栏用：按钮点击时现建现弹）。
-pub fn build_popup_at(index: usize) -> SysResult<HMENU> {
-	let (_, items) = MENUS[index];
-	build_popup(items)
-}
-
-// ---------------- 构建 ----------------
-
 /// 构建菜单栏并返回其句柄（交由 main.rs 的 WindowMainOpts.menu 持有）。
 ///
 /// 任何一步失败都返回 Err，并尽量销毁已建好的部分菜单；不 panic。
-/// 构建完整菜单栏（自绘菜单栏后不再使用，保留给未来的系统菜单栏方案）。
-#[allow(dead_code)]
 pub fn build_menu_bar() -> SysResult<HMENU> {
 	validate_tables()?;
 	let bar = HMENU::CreateMenu()?;
@@ -204,7 +190,6 @@ pub fn build_menu_bar() -> SysResult<HMENU> {
 ///
 /// 让「清单唯一事实源」在运行期也生效：以后往菜单表里加项时若写错 id，启动即失败，
 /// 而不是让 WM_COMMAND 收到一个没人处理的未知命令。
-#[allow(dead_code)]
 fn validate_tables() -> SysResult<()> {
 	for (_, items) in MENUS {
 		for item in items {
@@ -223,12 +208,11 @@ fn build_popup(items: &[ItemDef]) -> SysResult<HMENU> {
 	let popup = HMENU::CreatePopupMenu()?;
 	for item in items {
 		let appended = match item {
-			ItemDef::Cmd(text, id) => {
-				// owner-draw：itemData 持有文本指针（WString 故意泄漏，进程生命周期）。
-				let ws: Box<WString> = Box::new(WString::from_str(text));
-				let ptr = Box::into_raw(ws) as *const std::ffi::c_void;
-				popup.AppendMenu(co::MF::OWNERDRAW, IdMenu::Id(*id), BmpPtrStr::Ptr(ptr))
-			}
+			ItemDef::Cmd(text, id) => popup.AppendMenu(
+				co::MF::STRING,
+				IdMenu::Id(*id),
+				BmpPtrStr::Str(WString::from_str(text)),
+			),
 			ItemDef::Sep => popup.AppendMenu(co::MF::SEPARATOR, IdMenu::None, BmpPtrStr::None),
 		};
 		if let Err(err) = appended {
@@ -241,7 +225,6 @@ fn build_popup(items: &[ItemDef]) -> SysResult<HMENU> {
 }
 
 /// 销毁已建好的菜单栏（已挂载的子菜单随之销毁），原样返回错误。
-#[allow(dead_code)]
 fn destroy_bar(mut bar: HMENU, err: co::ERROR) -> co::ERROR {
 	let _ = bar.DestroyMenu();
 	err

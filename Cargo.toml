@@ -9,7 +9,12 @@ readme = "README.md"
 
 [features]
 # 桌面 GUI 前端（src/bin/fer-gui）：默认不编，`--features gui` 才产出 fer-gui.exe。
-gui = ["dep:winsafe"]
+gui = [
+    "dep:winsafe",
+    "windows-sys/Win32_System_Registry",
+    "windows-sys/Win32_UI_Accessibility",
+    "windows-sys/Win32_UI_Controls",
+]
 
 [[bin]]
 name = "fer"

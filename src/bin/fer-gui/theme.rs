@@ -15,22 +15,11 @@ use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 // COLORREF 布局是 0x00BBGGRR（不是 RGB 顺序）。
-// 取值依据 WCAG 2.1 深色模式规范：
-//   - 背景不用纯黑，主文字不用纯白（避免 halation 光晕）
-//   - 正文对比度 ≥ 4.5:1（#1E1E1E + #E0E0E0 ≈ 11.5:1）
-//   - 次要文字 ≥ 4.5:1（#1E1E1E + #A9A9AB ≈ 6.5:1）
-/// 客户区背景 #1E1E1E
-pub const BG: u32 = 0x001E_1E1E;
-/// 列表背景 #252526
-pub const LIST_BG: u32 = 0x0026_2525;
-/// 输入框背景 #3C3C3C
-pub const EDIT_BG: u32 = 0x003C_3C3C;
-/// 主文字 #E0E0E0（规范推荐值，对比度约 11.5:1）
-pub const FG: u32 = 0x00E0_E0E0;
-/// 次要文字 / 表头 / 状态栏 #A9A9AB（对比度约 6.5:1）
-pub const FG_DIM: u32 = 0x00AB_A9A9;
-/// 选中行背景 #264F78
-pub const SELECT: u32 = 0x0078_4F26;
+pub const BG: u32 = 0x002B_2B2B;
+pub const LIST_BG: u32 = 0x0020_2020;
+pub const EDIT_BG: u32 = 0x003B_3B3B;
+pub const FG: u32 = 0x00F4_F4F4;
+pub const FG_DIM: u32 = 0x00CC_CCCC;
 
 #[link(name = "uxtheme")]
 unsafe extern "system" {
@@ -51,7 +40,6 @@ unsafe extern "system" {
 const ORD_ALLOW_DARK_MODE_FOR_WINDOW: usize = 133;
 /// `uxtheme!SetPreferredAppMode` 序号。
 const ORD_SET_PREFERRED_APP_MODE: usize = 135;
-/// `SetPreferredAppMode` 的 ForceDark。
 const PREFERRED_MODE_FORCE_DARK: i32 = 2;
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE`（Win10 1903+ 为 20）。
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -67,27 +55,39 @@ unsafe fn uxtheme_proc(
 	unsafe { GetProcAddress(module, ordinal as *const u8) }
 }
 
-/// 进程级：声明偏好深色。必须在创建窗口之前调用一次。
-pub fn prefer_dark_app_mode() {
+/// 启动时读取应用配色。系统不支持这些入口时保留标准控件颜色。
+pub fn init_dark_mode() -> bool {
+	use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+	use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+	use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+	let key = w::WString::from_str(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+	let name = w::WString::from_str("AppsUseLightTheme");
+	let mut light = 1u32;
+	let mut size = std::mem::size_of_val(&light) as u32;
 	unsafe {
-		let Some(proc) = uxtheme_proc(ORD_SET_PREFERRED_APP_MODE) else {
-			return;
+		if RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD,
+			std::ptr::null_mut(), (&raw mut light).cast(), &mut size) != 0 || light != 0 {
+			return false;
+		}
+		let mut contrast = HIGHCONTRASTW::default();
+		contrast.cbSize = std::mem::size_of_val(&contrast) as u32;
+		if SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize,
+			(&raw mut contrast).cast(), 0) == 0 || contrast.dwFlags & HCF_HIGHCONTRASTON != 0 {
+			return false;
+		}
+		let Some(set_mode) = uxtheme_proc(ORD_SET_PREFERRED_APP_MODE) else {
+			return false;
 		};
-		let set_preferred: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
-		set_preferred(PREFERRED_MODE_FORCE_DARK);
+		let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+		set_mode(PREFERRED_MODE_FORCE_DARK);
+		true
 	}
 }
 
 /// 窗口级：允许深色、切窗口主题、刷深标题栏。
 pub fn apply_window(hwnd: *mut c_void) {
 	unsafe {
-		if let Some(proc) = uxtheme_proc(ORD_ALLOW_DARK_MODE_FOR_WINDOW) {
-			let allow: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
-				std::mem::transmute(proc);
-			allow(hwnd, 1);
-		}
-		let theme = w::WString::from_str("DarkMode_Explorer");
-		SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+		apply_control(hwnd, "DarkMode_Explorer");
 		let on: i32 = 1;
 		DwmSetWindowAttribute(
 			hwnd,
