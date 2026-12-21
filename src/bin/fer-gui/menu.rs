@@ -17,7 +17,12 @@
 //!   - 失败：已挂到菜单栏上的子菜单随 DestroyMenu 一并销毁（仅极端情况下最后那个未挂载的
 //!     popup 会泄漏一个 HMENU，此时启动即将失败退出，不额外引入清理状态机）。
 
-use winsafe::{co, BmpPtrStr, HMENU, IdMenu, SysResult, WString};
+use std::rc::Rc;
+use winsafe::{self as w, co, gui, prelude::*, BmpPtrStr, HMENU, IdMenu, SysResult, WString};
+use windows_sys::Win32::UI::Controls::{MEASUREITEMSTRUCT, ODT_MENU};
+use windows_sys::Win32::UI::WindowsAndMessaging::MNC_EXECUTE;
+
+use crate::theme;
 
 // ---------------- 命令 ID ----------------
 // 取值 2001..=2016：与 main.rs 的结果表右键菜单（101..106）和历史菜单（1000..1999）
@@ -184,6 +189,120 @@ pub fn build_menu_bar() -> SysResult<HMENU> {
 		}
 	}
 	Ok(bar)
+}
+
+/// 只绘制菜单栏的背景和标题。保留原生 HMENU 和各项名称，方便系统导航及屏幕阅读器使用。
+pub fn dark_bar(bar: &HMENU, brush: &w::HBRUSH) -> SysResult<()> {
+	let mut info = w::MENUINFO::default();
+	info.fMask = co::MIM::BACKGROUND;
+	info.hbrBack = unsafe { brush.raw_copy() };
+	bar.SetMenuInfo(&info)?;
+	for index in 0..MENUS.len() {
+		let mut item = w::MENUITEMINFO::default();
+		item.fMask = co::MIIM::FTYPE | co::MIIM::DATA;
+		item.fType = co::MFT::OWNERDRAW;
+		item.dwItemData = index + 1;
+		bar.SetMenuItemInfo(w::IdPos::Pos(index as u32), &item)?;
+	}
+	Ok(())
+}
+
+fn bar_title(data: usize) -> Option<&'static str> {
+	MENUS.get(data.checked_sub(1)?).map(|entry| entry.0)
+}
+
+/// Win10 的默认非客户区绘制会在菜单下缘留下一条白线。
+fn paint_bar_edge(hwnd: &w::HWND) -> SysResult<()> {
+	if hwnd.IsIconic() {
+		return Ok(());
+	}
+	let window = hwnd.GetWindowRect()?;
+	let client = hwnd.ClientToScreenRc(hwnd.GetClientRect()?)?;
+	let bottom = client.top - window.top;
+	let line = w::RECT {
+		left: client.left - window.left,
+		top: bottom - 1,
+		right: client.right - window.left,
+		bottom,
+	};
+	let dc = hwnd.GetWindowDC()?;
+	theme::fill(&dc, line, theme::BG)
+}
+
+pub fn bind_bar(wnd: &gui::WindowMain, fonts: &Rc<theme::Fonts>) {
+	for event in [co::WM::NCPAINT, co::WM::NCACTIVATE] {
+		wnd.on().wm(event, {
+			let window = wnd.clone();
+			move |msg| {
+				let handled = unsafe { window.hwnd().DefWindowProc(msg) };
+				let _ = paint_bar_edge(window.hwnd());
+				Ok(handled)
+			}
+		});
+	}
+	wnd.on().wm(co::WM::MEASUREITEM, {
+		let fonts = fonts.clone();
+		let window = wnd.clone();
+		move |msg| {
+			if msg.wparam != 0 || msg.lparam == 0 {
+				return Ok(unsafe { window.hwnd().DefWindowProc(msg) });
+			}
+			// SAFETY: WM_MEASUREITEM 的参数在本次回调期间指向可写的 MEASUREITEMSTRUCT。
+			let item = unsafe { &mut *(msg.lparam as *mut MEASUREITEMSTRUCT) };
+			let Some(title) = bar_title(item.itemData).filter(|_| item.CtlType == ODT_MENU) else {
+				return Ok(unsafe { window.hwnd().DefWindowProc(msg) });
+			};
+			let dc = window.hwnd().GetDC()?;
+			let _font = dc.SelectObject(&*fonts.ui)?;
+			let size = dc.GetTextExtentPoint32(&title.replace('&', ""))?;
+			item.itemWidth = (size.cx + gui::dpi_x(8)) as u32;
+			item.itemHeight = (size.cy + gui::dpi_y(6)) as u32;
+			Ok(1)
+		}
+	});
+	wnd.on().wm(co::WM::DRAWITEM, {
+		let fonts = fonts.clone();
+		let window = wnd.clone();
+		move |msg| {
+			if msg.wparam != 0 || msg.lparam == 0 {
+				return Ok(unsafe { window.hwnd().DefWindowProc(msg) });
+			}
+			// SAFETY: WM_DRAWITEM 提供的结构及其设备上下文只在此消息中使用。
+			let item = unsafe { &*(msg.lparam as *const w::DRAWITEMSTRUCT) };
+			let Some(title) = bar_title(item.itemData).filter(|_| item.CtlType == co::ODT::MENU) else {
+				return Ok(unsafe { window.hwnd().DefWindowProc(msg) });
+			};
+			let dc = &item.hDC;
+			let saved = dc.SaveDC()?;
+			let hot = item.itemState.has(co::ODS::HOTLIGHT) || item.itemState.has(co::ODS::SELECTED);
+			let mut flags = co::DT::CENTER;
+			if item.itemState.has(co::ODS::NOACCEL) {
+				flags |= co::DT::HIDEPREFIX;
+			}
+			{
+				let _font = dc.SelectObject(&*fonts.ui)?;
+				theme::fill(dc, item.rcItem, if hot { theme::HOVER } else { theme::BG })?;
+				theme::text(dc, item.rcItem, title, theme::FG, flags)?;
+			}
+			dc.RestoreDC(saved)?;
+			Ok(1)
+		}
+	});
+	wnd.on().wm(co::WM::MENUCHAR, {
+		let window = wnd.clone();
+		move |msg| {
+			// 自绘项的助记键由窗口解析，子菜单仍由系统处理。
+			if window.hwnd().GetMenu().is_some_and(|menu| menu.ptr() as isize == msg.lparam)
+				&& let Some(key) = char::from_u32(msg.wparam as u16 as u32)
+				&& let Some(index) = MENUS.iter().position(|(title, _)| {
+					title.split_once('&').is_some_and(|(_, suffix)| suffix.starts_with(key.to_ascii_uppercase()))
+				})
+			{
+				return Ok(((MNC_EXECUTE as isize) << 16) | index as isize);
+			}
+			Ok(unsafe { window.hwnd().DefWindowProc(msg) })
+		}
+	});
 }
 
 /// 构建前自检：菜单结构表里出现的每个命令 id 都必须在冻结清单 ALL_COMMANDS 内。

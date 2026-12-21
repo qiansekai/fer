@@ -8,7 +8,7 @@
 //! 线程模型：UI 线程只碰控件；后台线程只做 HTTP；结果经 mpsc 回到 UI 线程，由
 //! WM_TIMER 驱动消费（跨线程直接操作控件会死锁，winsafe 文档明确要求走 UI 线程）。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -25,19 +25,31 @@ mod http;
 mod json;
 mod menu;
 mod query;
+mod results;
 mod serve_ctl;
 mod theme;
+mod toolbar;
 
 use config::Config;
-use ferapi::{FerClient, Hit, SearchResult};
+use ferapi::{FerClient, SearchResult};
+use results::Row;
 use query::{SearchState, SortKey, sort_from_column};
 
-const PAD: i32 = 8;
-const RESULTS_Y: i32 = 64;
-const HEADER_H: i32 = 22;
-const STATUS_H: i32 = 26;
+const PAD: i32 = 10;
+const SEARCH_Y: i32 = 6;
+const SEARCH_H: i32 = 34;
+const FILTER_Y: i32 = SEARCH_Y + SEARCH_H + 5;
+const FILTER_H: i32 = 26;
+const RESULTS_Y: i32 = FILTER_Y + FILTER_H + 5;
+const STATUS_H: i32 = 28;
+const NAME_WIDTH: i32 = 290;
+const DIR_WIDTH: i32 = 430;
+const MIN_WIDTH: i32 = 570;
+const MIN_HEIGHT: i32 = 300;
+const HINT: &str = "搜索文件和文件夹";
 const TITLE_BASE: &str = "fer GUI";
 const SEARCH_TITLES: [&str; 5] = ["名称", "所在目录", "大小", "修改时间", "类型"];
+const USAGE_TITLES: [&str; 5] = ["名称", "路径", "大小", "文件数", "磁盘占用"];
 const TIMER_PUMP: usize = 1;
 /// 输入防抖期间的泵间隔。
 const TIMER_PUMP_MS: u32 = 20;
@@ -52,10 +64,10 @@ const DEBOUNCE_MS: u64 = 80;
 /// （文件 vs 目录、今天 vs 本周）。组为 `None` 的 chip 可自由叠加。
 const CHIP_DEFS: [(&str, &str, Option<&str>); 6] = [
 	("文件", "type:file", Some("type")),
-	("目录", "type:dir", Some("type")),
+	("文件夹", "type:dir", Some("type")),
 	("今天", "dm:today", Some("dm")),
 	("本周", "dm:thisweek", Some("dm")),
-	(">1MB", "size:>1mb", None),
+	("> 1 MB", "size:>1mb", None),
 	("隐藏", "hidden:true", None),
 ];
 const HTTP_TIMEOUT: Duration = Duration::from_millis(4000);
@@ -105,7 +117,7 @@ enum Mode {
 struct AppState {
 	search: SearchState,
 	cfg: Config,
-	hits: Vec<Hit>,
+	rows: Vec<Row>,
 	/// 输入防抖：待发起的查询与其最后编辑时间（0 = 无待发起）。
 	pending_query: String,
 	pending_since_ms: u64,
@@ -126,18 +138,17 @@ struct AppState {
 struct App {
 	wnd: gui::WindowMain,
 	txt_query: gui::Edit,
+	search_label: Option<gui::Label>,
 	btn_history: gui::Button,
-	/// 行负载 = 结果序号（供键盘/右键按行定位，不依赖 ListView 的 uid）。
-	list: gui::ListView<usize>,
-	header_labels: Vec<gui::Label>,
+	btn_clear: gui::Button,
+	fonts: Rc<theme::Fonts>,
+	list: gui::ListView<()>,
+	/// 只自动调整宽度仍由程序管理的列。与上一次布局不同表示用户拖过分隔线。
+	auto_widths: Rc<Cell<(i32, i32)>>,
 	chips: Vec<gui::CheckBox>,
 	btn_du: gui::Button,
 	lbl_status: gui::Label,
 	lbl_index: gui::Label,
-	/// 深色画刷（裸句柄；进程退出由系统回收）。
-	brush_bg: isize,
-	brush_edit: isize,
-	brush_header: isize,
 	/// 结果表小图标列表（裸句柄）与「文件类型 -> 图标序号」缓存。
 	icon_list: isize,
 	icons: Rc<RefCell<std::collections::HashMap<String, i32>>>,
@@ -271,48 +282,78 @@ impl App {
 			..Default::default()
 		};
 		if dark {
-			opts.class_bg_brush = gui::Brush::Handle(unsafe { w::HBRUSH::from_ptr(theme::solid(theme::BG)) });
+			let mut brush = w::HBRUSH::CreateSolidBrush(theme::color(theme::BG))?;
+			menu::dark_bar(&opts.menu, &brush)?;
+			// 注册窗口类后画刷的所有权归系统，菜单随窗口销毁。
+			opts.class_bg_brush = gui::Brush::Handle(brush.leak());
 		}
+		opts.style |= co::WS::SIZEBOX | co::WS::MINIMIZEBOX | co::WS::MAXIMIZEBOX;
 		let wnd = gui::WindowMain::new(opts);
-		let button_width = 88;
-		let txt_query = gui::Edit::new(&wnd, gui::EditOpts {
-			position: gui::dpi(PAD, PAD),
-			width: gui::dpi_x(win_w - PAD * 3 - button_width),
-			height: gui::dpi_y(24),
+		let button_width = 106;
+		let clear_width = if dark { 28 } else { 50 };
+		let clear_x = win_w - PAD - button_width - clear_width - 9;
+		let mut edit = gui::EditOpts {
+			position: gui::dpi(PAD, SEARCH_Y + 3),
+			width: gui::dpi_x(clear_x - PAD - 5),
+			height: gui::dpi_y(27),
 			control_style: co::ES::AUTOHSCROLL,
 			resize_behavior: (gui::Horz::Resize, gui::Vert::None),
 			..Default::default()
+		};
+		if dark {
+			// 无边框的原生 Edit 负责光标、选区和输入法。外框和历史入口共用一行。
+			edit.position = gui::dpi(PAD + 32, SEARCH_Y + 7);
+			edit.width = gui::dpi_x(clear_x - PAD - 34);
+			edit.height = gui::dpi_y(21);
+			edit.window_ex_style = co::WS_EX::default();
+		}
+		// Win32 从输入框前面的 STATIC 读取无障碍名称。深色模式下这个标签显示搜索图标。
+		let search_label = dark.then(|| gui::Label::new(&wnd, gui::LabelOpts {
+			text: HINT,
+			position: gui::dpi(PAD + 4, SEARCH_Y + 3),
+			size: gui::dpi(25, SEARCH_H - 6),
+			control_style: co::SS::NOTIFY | co::SS::NOPREFIX,
+			..Default::default()
+		}));
+		let txt_query = gui::Edit::new(&wnd, edit);
+		let btn_clear = gui::Button::new(&wnd, gui::ButtonOpts {
+			text: if dark { "清空搜索" } else { "清空" },
+			position: gui::dpi(clear_x, SEARCH_Y + 3),
+			width: gui::dpi_x(clear_width),
+			height: gui::dpi_y(SEARCH_H - 6),
+			window_style: co::WS::CHILD | co::WS::TABSTOP,
+			resize_behavior: (gui::Horz::Repos, gui::Vert::None),
+			..Default::default()
 		});
 
-		let list = gui::ListView::<usize>::new(&wnd, gui::ListViewOpts {
-			position: gui::dpi(0, RESULTS_Y + HEADER_H),
-			size: gui::dpi(win_w, win_h - RESULTS_Y - HEADER_H - STATUS_H),
-			control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS | co::LVS::NOCOLUMNHEADER,
+		let list = gui::ListView::<()>::new(&wnd, gui::ListViewOpts {
+			position: gui::dpi(0, RESULTS_Y),
+			size: gui::dpi(win_w, win_h - RESULTS_Y - STATUS_H),
+			control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS | co::LVS::OWNERDATA,
 			control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER
 				| co::LVS_EX::LABELTIP | co::LVS_EX::INFOTIP,
 			window_ex_style: co::WS_EX::default(),
 			resize_behavior: (gui::Horz::Resize, gui::Vert::Resize),
 			columns: &[
-				(SEARCH_TITLES[0], gui::dpi_x(290)),
-				(SEARCH_TITLES[1], gui::dpi_x(430)),
-				(SEARCH_TITLES[2], gui::dpi_x(96)),
-				(SEARCH_TITLES[3], gui::dpi_x(150)),
-				(SEARCH_TITLES[4], gui::dpi_x(86)),
+				(SEARCH_TITLES[0], gui::dpi_x(NAME_WIDTH)),
+				(SEARCH_TITLES[1], gui::dpi_x(DIR_WIDTH)),
+				(SEARCH_TITLES[2], gui::dpi_x(108)),
+				(SEARCH_TITLES[3], gui::dpi_x(158)),
+				(SEARCH_TITLES[4], gui::dpi_x(102)),
 			],
 			..Default::default()
 		});
-		let header_labels = Self::build_header_labels(&wnd);
 
-		let button = |text: &str, y| gui::Button::new(&wnd, gui::ButtonOpts {
+		let button = |text: &str, y, height| gui::Button::new(&wnd, gui::ButtonOpts {
 			text,
-			position: gui::dpi(win_w - PAD - button_width, y),
+			position: gui::dpi(win_w - PAD - button_width - 3, y),
 			width: gui::dpi_x(button_width),
-			height: gui::dpi_y(24),
+			height: gui::dpi_y(height),
 			resize_behavior: (gui::Horz::Repos, gui::Vert::None),
 			..Default::default()
 		});
-		let btn_history = button("最近搜索", PAD);
-		let btn_du = button("占用分析", 36);
+		let btn_history = button("最近搜索", SEARCH_Y + 3, SEARCH_H - 6);
+		let btn_du = button("占用分析", FILTER_Y, FILTER_H);
 		let chips = Self::build_chips(&wnd);
 
 		let status = |text: &str, right| gui::Label::new(&wnd, gui::LabelOpts {
@@ -329,7 +370,7 @@ impl App {
 		let state = Rc::new(RefCell::new(AppState {
 			search: SearchState::new(cfg.limit),
 			cfg,
-			hits: Vec::new(),
+			rows: Vec::new(),
 			pending_query: String::new(),
 			pending_since_ms: 0,
 			active_search: None,
@@ -348,16 +389,16 @@ impl App {
 		let app = Self {
 			wnd,
 			txt_query,
+			search_label,
 			btn_history,
+			btn_clear,
+			fonts: Rc::new(theme::Fonts::new()?),
 			list,
-			header_labels,
+			auto_widths: Rc::new(Cell::new((gui::dpi_x(NAME_WIDTH), gui::dpi_x(DIR_WIDTH)))),
 			chips,
 			btn_du,
 			lbl_status,
 			lbl_index,
-			brush_bg: theme::solid(theme::BG) as isize,
-			brush_edit: theme::solid(theme::EDIT_BG) as isize,
-			brush_header: theme::solid(theme::HEADER_BG) as isize,
 			icon_list,
 			icons: Rc::new(RefCell::new(std::collections::HashMap::new())),
 			client,
@@ -380,42 +421,40 @@ impl App {
 			st.search.set_limit(limit);
 		}
 
+		if dark {
+			theme::bind_dark(&app);
+		}
 		app.events(dark);
 		app.wnd.run_main(None)
 	}
 
 	fn build_chips(wnd: &gui::WindowMain) -> Vec<gui::CheckBox> {
-		CHIP_DEFS
-			.iter()
-			.enumerate()
-			.map(|(i, (label, _, _))| {
-				gui::CheckBox::new(wnd, gui::CheckBoxOpts {
-					text: label,
-					position: gui::dpi(PAD + [0, 59, 132, 191, 264, 338][i], 36),
-					size: gui::dpi(66, 24),
-					control_style: co::BS::AUTOCHECKBOX | co::BS::PUSHLIKE,
-					..Default::default()
-				})
+		let mut x = PAD;
+		CHIP_DEFS.iter().enumerate().map(|(i, (label, _, group))| {
+			let width = [56, 72, 56, 56, 82, 56][i];
+			if i != 0 {
+				x += if *group == CHIP_DEFS[i - 1].2 { 2 } else { 16 };
+			}
+			let position = gui::dpi(x, FILTER_Y);
+			x += width;
+			gui::CheckBox::new(wnd, gui::CheckBoxOpts {
+				text: label,
+				position,
+				size: gui::dpi(width, FILTER_H),
+				control_style: co::BS::AUTOCHECKBOX | co::BS::PUSHLIKE,
+				..Default::default()
 			})
-			.collect()
-	}
-
-	fn build_header_labels(wnd: &gui::WindowMain) -> Vec<gui::Label> {
-		SEARCH_TITLES
-			.iter()
-			.map(|title| {
-				gui::Label::new(wnd, gui::LabelOpts {
-					text: title,
-					position: gui::dpi(0, RESULTS_Y),
-					size: gui::dpi(120, HEADER_H),
-					control_style: co::SS::LEFT | co::SS::CENTERIMAGE | co::SS::NOTIFY,
-					..Default::default()
-				})
-			})
-			.collect()
+		}).collect()
 	}
 
 	fn events(&self, dark: bool) {
+		self.btn_clear.on().bn_clicked({
+			let app = self.clone();
+			move || {
+				app.menu_command(menu::CMD_CLEAR);
+				Ok(())
+			}
+		});
 		self.btn_history.on().bn_clicked({
 			let app = self.clone();
 			move || {
@@ -565,7 +604,7 @@ impl App {
 		});
 
 		self.wnd.on().wm_get_min_max_info(|p| {
-			p.info.ptMinTrackSize = w::POINT { x: gui::dpi_x(544), y: gui::dpi_y(280) };
+			p.info.ptMinTrackSize = w::POINT { x: gui::dpi_x(MIN_WIDTH), y: gui::dpi_y(MIN_HEIGHT) };
 			Ok(())
 		});
 		self.wnd.on().wm_size({
@@ -583,37 +622,43 @@ impl App {
 				Ok(())
 			}
 		});
-		for (index, label) in self.header_labels.iter().enumerate() {
-			label.on().stn_clicked({
-				let app = self.clone();
-				move || {
-					app.on_column_click(index);
-					Ok(())
+		self.list.on().lvn_get_disp_info({
+			let app = self.clone();
+			move |p| {
+				let index = p.item.iItem as usize;
+				let st = app.state.borrow();
+				if let Some(row) = st.rows.get(index) {
+					row.display(&mut p.item, || app.icon_for(row));
 				}
-			});
-		}
+				Ok(())
+			}
+		});
+		self.list.on().lvn_od_find_item({
+			let app = self.clone();
+			move |request| Ok(results::find(&app.state.borrow().rows, request))
+		});
 
-		if dark {
-			self.dark_events();
-		}
 		self.wnd.on().wm_create({
 			let app = self.clone();
 			move |_p: w::msg::WmCreate| -> w::AnyResult<i32> {
+				use windows_sys::Win32::UI::Controls::{LVM_SETIMAGELIST, LVSIL_SMALL};
 				use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-				const LVM_SETIMAGELIST: u32 = 0x1003;
-				const EM_SETCUEBANNER: u32 = 0x1501;
-				const EM_SETMARGINS: u32 = 0x00d3;
-				if dark {
-					app.apply_dark_theme();
-				} else {
-					theme::apply_control(app.list.hwnd().ptr(), "Explorer");
-				}
-				let hint = w::WString::from_str("搜索文件和文件夹");
+				theme::apply_controls(&app, dark)?;
 				unsafe {
-					SendMessageW(app.list.hwnd().ptr(), LVM_SETIMAGELIST, 1, app.icon_list);
-					SendMessageW(app.txt_query.hwnd().ptr(), EM_SETCUEBANNER, 1, hint.as_ptr() as isize);
-					SendMessageW(app.txt_query.hwnd().ptr(), EM_SETMARGINS, 3, gui::dpi_x(5) as isize * 0x10001);
+					SendMessageW(app.list.hwnd().ptr(), LVM_SETIMAGELIST, LVSIL_SMALL as usize, app.icon_list);
+					if !dark {
+						let _ = app.txt_query.hwnd().SendMessage(w::msg::EmSetCueBanner {
+							show_even_with_focus: true,
+							text: w::WString::from_str(HINT),
+						});
+					}
+					let margin = gui::dpi_x(if dark { 1 } else { 5 });
+					app.txt_query.hwnd().SendMessage(w::msg::EmSetMargins {
+						margins: co::EC::LEFTMARGIN | co::EC::RIGHTMARGIN,
+						size: w::SIZE::with(margin, margin),
+					});
 				}
+				theme::align_numbers(&app.list, false);
 				app.start_timers();
 				Ok(0)
 			}
@@ -634,133 +679,6 @@ impl App {
 				Ok(())
 			}
 		});
-	}
-
-	fn dark_events(&self) {
-		self.wnd.on().wm_ctl_color_btn({
-			let app = self.clone();
-			move |p| {
-				unsafe {
-					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetBkMode, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::FG);
-					SetBkColor(p.hdc.ptr(), theme::BG);
-					SetBkMode(p.hdc.ptr(), 1);
-					Ok(w::HBRUSH::from_ptr(app.brush_bg as *mut _))
-				}
-			}
-		});
-		self.wnd.on().wm_ctl_color_edit({
-			let app = self.clone();
-			move |p| {
-				unsafe {
-					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::EDIT_FG);
-					SetBkColor(p.hdc.ptr(), theme::EDIT_BG);
-					Ok(w::HBRUSH::from_ptr(app.brush_edit as *mut _))
-				}
-			}
-		});
-		self.wnd.on().wm_ctl_color_static({
-			let app = self.clone();
-			move |p| {
-				unsafe {
-					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					let is_header = app
-						.header_labels
-						.iter()
-						.any(|label| label.hwnd().ptr() == p.hwnd.ptr());
-					let (text, back, brush) = if is_header {
-						(theme::FG_DIM, theme::HEADER_BG, app.brush_header)
-					} else {
-						(theme::FG_DIM, theme::BG, app.brush_bg)
-					};
-					SetTextColor(p.hdc.ptr(), text);
-					SetBkColor(p.hdc.ptr(), back);
-					Ok(w::HBRUSH::from_ptr(brush as *mut _))
-				}
-			}
-		});
-		if let Some(header) = self.list.header() {
-			let app = self.clone();
-			header.on().nm_custom_draw(move |p| {
-				use winsafe::co::{CDDS, CDRF};
-				if p.dwDrawStage == CDDS::PREPAINT {
-					return Ok(CDRF::NOTIFYITEMDRAW);
-				}
-				if p.dwDrawStage == CDDS::ITEMPREPAINT {
-					unsafe {
-						use windows_sys::Win32::Graphics::Gdi::{DrawTextW, FillRect, SetBkMode, SetTextColor};
-						let mut rc = windows_sys::Win32::Foundation::RECT {
-							left: p.rc.left,
-							top: p.rc.top,
-							right: p.rc.right,
-							bottom: p.rc.bottom,
-						};
-						FillRect(p.hdc.ptr(), &rc, app.brush_bg as *mut _);
-						SetTextColor(p.hdc.ptr(), theme::FG_DIM);
-						SetBkMode(p.hdc.ptr(), 1);
-						let index = p.dwItemSpec;
-						let mut title = match &app.state.borrow().mode {
-							Mode::Search => SEARCH_TITLES[index],
-							Mode::Du { .. } => ["名称", "路径", "大小", "文件数", "占用"][index],
-						}.to_string();
-						let (sort, desc) = app.state.borrow().search.sort();
-						let active = match sort {
-							SortKey::Name => 0,
-							SortKey::Path => 1,
-							SortKey::Size => 2,
-							SortKey::Mtime => 3,
-							_ => usize::MAX,
-						};
-						if matches!(app.state.borrow().mode, Mode::Search) && active == index {
-							title.push_str(if desc { "  ↓" } else { "  ↑" });
-						}
-						let text = w::WString::from_str(&title);
-						DrawTextW(p.hdc.ptr(), text.as_ptr(), -1, &mut rc, 0x0020 | 0x0004 | 0x0800);
-					}
-					return Ok(CDRF::SKIPDEFAULT);
-				}
-				Ok(CDRF::DODEFAULT)
-			});
-		}
-		self.list.on().nm_custom_draw(|p| {
-			use winsafe::co::{CDDS, CDRF};
-			if p.mcd.dwDrawStage == CDDS::PREPAINT {
-				return Ok(CDRF::NOTIFYITEMDRAW);
-			}
-			if p.mcd.dwDrawStage == CDDS::ITEMPREPAINT {
-				let selected = p.mcd.uItemState.raw() & winsafe::co::CDIS::SELECTED.raw() != 0;
-				p.clrText = unsafe { w::COLORREF::from_raw(theme::FG) };
-				p.clrTextBk = unsafe {
-					w::COLORREF::from_raw(if selected { theme::SELECT } else { theme::LIST_BG })
-				};
-				return Ok(CDRF::NEWFONT);
-			}
-			Ok(CDRF::DODEFAULT)
-		});
-	}
-
-	fn apply_dark_theme(&self) {
-		use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-		theme::apply_window(self.wnd.hwnd().ptr());
-		theme::apply_control(self.list.hwnd().ptr(), "DarkMode_Explorer");
-		if let Some(header) = self.list.header() {
-									theme::apply_control(header.hwnd().ptr(), "DarkMode_ItemsView");
-		}
-		for control in [self.txt_query.hwnd(), self.btn_history.hwnd(), self.btn_du.hwnd()] {
-			theme::apply_control(control.ptr(), "DarkMode_Explorer");
-		}
-		for chip in &self.chips {
-			theme::apply_control(chip.hwnd().ptr(), "DarkMode_Explorer");
-		}
-		const LVM_SETBKCOLOR: u32 = 0x1001;
-		const LVM_SETTEXTCOLOR: u32 = 0x1024;
-		const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
-		unsafe {
-			SendMessageW(self.list.hwnd().ptr(), LVM_SETBKCOLOR, 0, theme::LIST_BG as isize);
-			SendMessageW(self.list.hwnd().ptr(), LVM_SETTEXTCOLOR, 0, theme::FG as isize);
-			SendMessageW(self.list.hwnd().ptr(), LVM_SETTEXTBKCOLOR, 0, theme::LIST_BG as isize);
-		}
 	}
 
 	fn focus_query(&self, select_all: bool) {
@@ -829,7 +747,7 @@ impl App {
 		}
 	}
 
-	/// 关闭时落盘：上次查询 / 排序 / limit（窗口几何在下一批补）。
+	/// 保存搜索偏好和常规窗口的位置。
 	fn save_config(&self) {
 		let mut cfg = self.state.borrow().cfg.clone();
 		cfg.last_query = self.txt_query.text().unwrap_or_default();
@@ -840,7 +758,9 @@ impl App {
 			cfg.sort_desc = desc;
 			cfg.limit = st.search.limit();
 		}
-		if let Ok(rc) = self.wnd.hwnd().GetWindowRect() {
+		if !self.wnd.hwnd().IsIconic() && !self.wnd.hwnd().IsZoomed()
+			&& let Ok(rc) = self.wnd.hwnd().GetWindowRect()
+		{
 			cfg.win_x = rc.left;
 			cfg.win_y = rc.top;
 			cfg.win_w = rc.right - rc.left;
@@ -857,6 +777,13 @@ impl App {
 	/// 输入变化：登记待发起（由 WM_TIMER 做防抖）。
 	fn on_query_changed(&self) {
 		let text = self.txt_query.text().unwrap_or_default();
+		let clear = self.btn_clear.hwnd();
+		let empty = text.is_empty();
+		if clear.IsWindowVisible() == empty {
+			clear.ShowWindow(if empty { co::SW::HIDE } else { co::SW::SHOWNA });
+		}
+		// 单行 Edit 在键入和删除时会直接画字。首字符和最后一个字符也要刷新整行。
+		let _ = self.txt_query.hwnd().InvalidateRect(None, false);
 		{
 			let mut st = self.state.borrow_mut();
 			st.active_search = None;
@@ -941,8 +868,9 @@ impl App {
 			menu::CMD_START_SERVE => self.start_serve(),
 			menu::CMD_OPEN_CONFIG_DIR => self.open_config_dir(),
 			menu::CMD_CLEAR => {
-				let _ = self.txt_query.set_text("");
-				self.clear_results();
+				if let Err(err) = self.txt_query.set_text("") {
+					self.set_status(&format!("清空搜索失败，{err}"));
+				}
 				self.focus_query(false);
 			}
 			menu::CMD_SEARCH_NOW => self.trigger_search_now(),
@@ -958,12 +886,11 @@ impl App {
 	fn act_copy(&self, id: u16) {
 		let st = self.state.borrow();
 		let paths: Vec<_> = self.list.items().iter_selected().filter_map(|row| {
-			let index = *row.data().borrow();
-			let path = &st.hits.get(index)?.path;
+			let path = st.rows.get(row.index() as usize)?.path();
 			Some(match id {
 				menu::CMD_COPY_NAME => format::file_name(path),
 				menu::CMD_COPY_DIR => format::parent_dir(path),
-				_ => path.as_str(),
+				_ => path,
 			})
 		}).collect();
 		if paths.is_empty() {
@@ -1097,8 +1024,9 @@ impl App {
 		};
 		let _ = self.btn_du.hwnd().SetWindowText("返回上级");
 		self.clear_rows();
+		self.set_column_titles(USAGE_TITLES);
 		self.update_sort_arrow();
-		let _ = self.wnd.hwnd().SetWindowText(&format!("{TITLE_BASE} - 占用分析"));
+		let _ = self.wnd.hwnd().SetWindowText(&format!("{TITLE_BASE} - 占用分析   {}", breadcrumb(&root)));
 		self.set_status(&format!("正在分析占用：{root} …"));
 		let tx = self.tx.clone();
 		let client = self.client.clone();
@@ -1149,68 +1077,67 @@ impl App {
 	fn analyze_selection(&self) {
 		let Some(idx) = self.focused_index().or_else(|| {
 			let st = self.state.borrow();
-			if st.hits.is_empty() { None } else { Some(0) }
+			(!st.rows.is_empty()).then_some(0)
 		}) else {
 			self.set_status("占用分析：请先选中一个文件夹");
 			return;
 		};
 		let (path, is_dir) = {
 			let st = self.state.borrow();
-			match st.hits.get(idx) {
-				Some(h) => (h.path.clone(), h.is_dir),
+			match st.rows.get(idx) {
+				Some(row) => (row.path().to_owned(), row.is_dir()),
 				None => return,
 			}
 		};
 		if is_dir {
 			self.enter_du(&path);
-		} else {
-			self.enter_du(format::parent_dir(&path));
+		} else if let Some(parent) = format::parent_of(&path) {
+			self.enter_du(&parent);
 		}
 	}
 
-	/// 渲染目录占用结果（复用同一张表：名称/路径/大小/文件数/占用 —— 第 5 列是分配簇字节，
-	/// /api/du 的 children 不提供子目录数）。
-	fn render_du(&self, res: &ferapi::DuResult) {
-		self.set_column_titles(["名称", "路径", "大小", "文件数", "占用"]);
-		self.list.set_redraw(false);
-		let _ = self.list.items().delete_all();
-		let mut hits: Vec<Hit> = Vec::with_capacity(res.children.len());
-		for node in &res.children {
-			let name = format::file_name(&node.path).to_string();
-			let size = format::human_size(node.size);
-			let files = format::human_count(node.files);
-			let allocated = format::human_size(node.allocated);
-			let _ = self
-				.list
-				.items()
-				.add(&[name, node.path.clone(), size, files, allocated], None, hits.len());
-			hits.push(Hit {
-				path: node.path.clone(),
-				is_dir: true,
-				size: node.size,
-				allocated: node.allocated,
-				mtime: 0,
-				ctime: 0,
-				flags: 0,
-			});
-		}
-		self.list.set_redraw(true);
-		self.state.borrow_mut().hits = hits;
-		self.set_status(&format!(
-			"占用 {} ［{}］ —— 合计 {}（分配 {}）· {} 文件 · {} 目录{}",
-			breadcrumb(&res.root),
-			res.root,
+	fn render_du(&self, res: ferapi::DuResult) {
+		let count = res.children.len();
+		let mut summary = format!(
+			"{} 个文件夹，{} 个文件    大小 {}    磁盘占用 {}",
+			format::human_count(res.dirs),
+			format::human_count(res.files),
 			format::human_size(res.total_bytes),
 			format::human_size(res.total_allocated),
-			format::human_count(res.files),
-			format::human_count(res.dirs),
-			if res.truncated { " · 已截断" } else { "" },
-		));
+		);
+		if res.truncated {
+			summary.push_str(&format!("    显示前 {count} 项"));
+		}
+		self.show_rows(res.children.into_iter().map(Row::Usage).collect(), &summary);
 	}
 
 	fn clear_rows(&self) {
-		let _ = self.list.items().delete_all();
-		self.state.borrow_mut().hits.clear();
+		if let Err(err) = self.list.items().set_count(0, None) {
+			self.set_status(&format!("清空结果失败，{err}"));
+			return;
+		}
+		self.state.borrow_mut().rows.clear();
+		self.layout_columns();
+	}
+
+	/// 同行数的两次查询也要清掉旧的焦点、选择与滚动位置。设置条数时控件会同步请求数据。
+	fn show_rows(&self, rows: Vec<Row>, status: &str) {
+		self.list.set_redraw(false);
+		let updated = self.list.items().set_count(0, None).and_then(|_| {
+			let count = rows.len() as u32;
+			self.state.borrow_mut().rows = rows;
+			self.list.items().set_count(count, None)
+		});
+		self.list.set_redraw(true);
+		let _ = self.list.hwnd().InvalidateRect(None, true);
+		self.layout_columns();
+		match updated {
+			Ok(()) => self.set_status(status),
+			Err(err) => {
+				self.clear_rows();
+				self.set_status(&format!("显示结果失败，{err}"));
+			}
+		}
 	}
 
 	fn clear_results(&self) {
@@ -1226,7 +1153,7 @@ impl App {
 	}
 
 	fn start_timers(&self) {
-		// 泵按「空闲低频 + 按需加速」运行：空闲 5Hz 兜底，输入防抖期间 40ms，
+		// 空闲时用低频定时器兜底，输入时按 TIMER_PUMP_MS 加速，
 		// 后台回包时 wake_pump 拉到 1ms 立即处理。常驻 25Hz 空泵实测占 0.94% 单核。
 		let _ = self.wnd.hwnd().SetTimer(TIMER_PUMP, 1, None);
 		let _ = self.wnd.hwnd().SetTimer(TIMER_STATS, TIMER_STATS_MS, None);
@@ -1237,12 +1164,14 @@ impl App {
 		// 恢复上次窗口位置与尺寸（存的是物理像素，直接喂 SetWindowPos）。
 		let cfg = self.state.borrow().cfg.clone();
 		if cfg.win_x != i32::MIN && cfg.win_w >= 400 && cfg.win_h >= 300 {
+			let width = cfg.win_w.max(gui::dpi_x(MIN_WIDTH));
+			let height = cfg.win_h.max(gui::dpi_y(MIN_HEIGHT));
 			// 显示器布局可能已变（拔掉副屏/改分辨率），旧坐标可能整窗落在屏幕外。
-			let (px, py) = clamp_window_pos(cfg.win_x, cfg.win_y, cfg.win_w, cfg.win_h);
+			let (px, py) = clamp_window_pos(cfg.win_x, cfg.win_y, width, height);
 			let _ = self.wnd.hwnd().SetWindowPos(
 				w::HwndPlace::None,
 				w::POINT { x: px, y: py },
-				w::SIZE { cx: cfg.win_w, cy: cfg.win_h },
+				w::SIZE { cx: width, cy: height },
 				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
 			);
 		}
@@ -1334,7 +1263,7 @@ impl App {
 					return; // 过期占用响应（用户已切换目录）
 				}
 				match result {
-					Ok(res) => self.render_du(&res),
+					Ok(res) => self.render_du(res),
 					Err(e) => self.set_status(&format!("占用查询失败：{e}")),
 				}
 			}
@@ -1343,13 +1272,17 @@ impl App {
 				self.refresh_index_info();
 			}
 			TaskMsg::IndexInfo(line) => {
-				let _ = self.lbl_index.hwnd().SetWindowText(&line);
+				let label = self.lbl_index.hwnd();
+				if !label.GetWindowText().is_ok_and(|current| current == line) {
+					let _ = label.SetWindowText(&line);
+				}
 			}
 		}
 	}
 
 	/// 切换表头列标题（搜索模式 / du 模式语义不同）。
 	fn set_column_titles(&self, titles: [&str; 5]) {
+		theme::align_numbers(&self.list, titles == USAGE_TITLES);
 		if let Ok(cols) = self.list.cols().iter() {
 			for (i, col) in cols.enumerate() {
 				if let Some(t) = titles.get(i) {
@@ -1357,20 +1290,17 @@ impl App {
 				}
 			}
 		}
-		for (label, title) in self.header_labels.iter().zip(titles) {
-			let _ = label.hwnd().SetWindowText(title);
-		}
-		self.update_header_labels();
 	}
 
-	/// 按「文件类型」缓存图标序号；同一扩展名只取一次。
-	fn icon_for(&self, key: &str, path: &str, is_dir: bool) -> i32 {
-		if let Some(v) = self.icons.borrow().get(key) {
-			return *v;
+	/// 目录和扩展名分开缓存；按文件类型取图标，不逐条访问搜索结果路径。
+	fn icon_for(&self, row: &Row) -> i32 {
+		let key = if row.is_dir() { "\\".to_owned() } else { row.extension().to_ascii_lowercase() };
+		if let Some(&index) = self.icons.borrow().get(&key) {
+			return index;
 		}
-		let idx = icon_index_for(self.icon_list, path, is_dir);
-		self.icons.borrow_mut().insert(key.to_string(), idx);
-		idx
+		let index = icon_index_for(self.icon_list, row.path(), row.is_dir());
+		self.icons.borrow_mut().insert(key, index);
+		index
 	}
 
 	fn layout(&self) {
@@ -1392,74 +1322,45 @@ impl App {
 				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
 			);
 		}
-		self.layout_header();
 		self.layout_columns();
-	}
-
-	fn layout_header(&self) {
-		let Ok(cols) = self.list.cols().iter() else { return };
-		let mut left = 0;
-		for (label, col) in self.header_labels.iter().zip(cols) {
-			let Ok(width) = col.width() else { continue };
-			let _ = label.hwnd().SetWindowPos(
-				w::HwndPlace::None,
-				w::POINT { x: left, y: gui::dpi_y(RESULTS_Y) },
-				w::SIZE { cx: width as i32, cy: gui::dpi_y(HEADER_H) },
-				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
-			);
-			left += width as i32;
-		}
+		let _ = self.wnd.hwnd().InvalidateRect(None, false);
 	}
 
 	fn layout_columns(&self) {
 		let Ok(rc) = self.list.hwnd().GetClientRect() else { return };
-		let Ok(cols) = self.list.cols().iter() else { return };
-		let fixed: i32 = cols.filter(|col| col.index() != 1)
-			.filter_map(|col| col.width().ok()).map(|w| w as i32).sum();
-		let width = (rc.right - fixed).max(gui::dpi_x(160));
-		let dir = self.list.cols().get(1);
-		if dir.width().ok() != Some(width as u32) {
-			let _ = dir.set_width(width);
+		if rc.right <= 0 {
+			return;
 		}
+		let name = self.list.cols().get(0);
+		let dir = self.list.cols().get(1);
+		let (Ok(name_now), Ok(dir_now)) = (name.width(), dir.width()) else { return };
+		let (mut auto_name, mut auto_dir) = self.auto_widths.get();
+		let preferred = (rc.right / 4).clamp(gui::dpi_x(156), gui::dpi_x(NAME_WIDTH));
+		if name_now as i32 == auto_name && preferred != auto_name && name.set_width(preferred).is_ok() {
+			auto_name = preferred;
+		}
+		if dir_now as i32 == auto_dir {
+			let Ok(cols) = self.list.cols().iter() else { return };
+			let fixed: i32 = cols.filter(|col| col.index() != 1)
+				.filter_map(|col| col.width().ok()).map(|width| width as i32).sum();
+			let width = (rc.right - fixed).max(gui::dpi_x(160));
+			if width != auto_dir && dir.set_width(width).is_ok() {
+				auto_dir = width;
+			}
+		}
+		self.auto_widths.set((auto_name, auto_dir));
 	}
 
 	fn render(&self, res: SearchResult) {
-		self.list.set_redraw(false);
-		let _ = self.list.items().delete_all();
-		let mut shown = 0usize;
-		for (index, hit) in res.hits.iter().enumerate() {
-			let name = format::file_name(&hit.path).to_string();
-			// 名称已含路径最后一段；这里只放所在目录，避免两列重复且都被截断。
-			let dir = format::parent_of(&hit.path).unwrap_or_default();
-			let size = if hit.is_dir { String::new() } else { format::human_size(hit.size) };
-			let mtime = format::format_time(hit.mtime);
-			let kind = if hit.is_dir {
-				"文件夹".to_string()
-			} else {
-				std::path::Path::new(&hit.path)
-					.extension()
-					.and_then(|e| e.to_str())
-					.map(|e| e.to_ascii_lowercase())
-					.unwrap_or_default()
-			};
-			let icon = self.icon_for(&kind, &hit.path, hit.is_dir);
-			let icon_opt = if icon >= 0 { Some(icon as u32) } else { None };
-			if self.list.items().add(&[name, dir, size, mtime, kind], icon_opt, index).is_ok() {
-				shown += 1;
-			}
-		}
-		self.list.set_redraw(true);
-		self.state.borrow_mut().hits = res.hits;
-		self.layout_columns();
-
+		let shown = res.hits.len();
 		let status = match &res.error {
 			Some(err) => format!("查询出错：{err}"),
 			None if shown == 0 && res.total == 0 => "没有匹配的文件或文件夹".to_string(),
 			None if shown == res.total as usize => format!("{} 个对象  ·  {} ms", format::human_count(res.total), res.took_ms),
-			None => format!("{} 个对象（显示 {}）  ·  {} ms", format::human_count(res.total), shown, res.took_ms),
+			None => format!("{} 个对象（显示 {}）  ·  {} ms",
+				format::human_count(res.total), format::human_count(shown as u64), res.took_ms),
 		};
-		self.set_status(&status);
-		self.update_sort_arrow();
+		self.show_rows(res.hits.into_iter().map(Row::Search).collect(), &status);
 	}
 
 	fn set_status(&self, text: &str) {
@@ -1468,17 +1369,12 @@ impl App {
 
 	// ---------------- 行交互 ----------------
 
-	/// 当前聚焦行号（行负载即结果序号）。
 	fn focused_index(&self) -> Option<usize> {
-		let item = self.list.items().focused()?;
-		let data = item.data();
-		let idx = *data.borrow();
-		Some(idx)
+		self.row_at(self.list.items().focused()?.index() as i32)
 	}
 
 	fn selected_path(&self, index: usize) -> Option<String> {
-		let st = self.state.borrow();
-		st.hits.get(index).map(|h| h.path.clone())
+		self.state.borrow().rows.get(index).map(|row| row.path().to_owned())
 	}
 
 	fn activate(&self, index: usize) {
@@ -1492,11 +1388,8 @@ impl App {
 	}
 
 	fn row_at(&self, view_index: i32) -> Option<usize> {
-		let index = u32::try_from(view_index).ok()?;
-		if index >= self.list.items().count() {
-			return None;
-		}
-		Some(*self.list.items().get(index).data().borrow())
+		let index = usize::try_from(view_index).ok()?;
+		(index < self.state.borrow().rows.len()).then_some(index)
 	}
 
 	fn on_context_menu(&self, view_index: i32, pt: w::POINT) {
@@ -1537,10 +1430,10 @@ impl App {
 			w::IdMenu::Id(MENU_HISTORY_CLEAR),
 			w::BmpPtrStr::Str(w::WString::from_str("清除历史")),
 		);
-		if let Ok(rc) = self.txt_query.hwnd().GetWindowRect()
+		if let Ok(rc) = self.btn_history.hwnd().GetWindowRect()
 			&& let Ok(Some(cmd)) = menu.TrackPopupMenu(
-				co::TPM::RETURNCMD | co::TPM::LEFTBUTTON,
-				w::POINT { x: rc.left, y: rc.bottom },
+				co::TPM::RETURNCMD | co::TPM::LEFTBUTTON | co::TPM::RIGHTALIGN,
+				w::POINT { x: rc.right, y: rc.bottom + gui::dpi_y(3) },
 				self.wnd.hwnd(),
 			)
 		{
@@ -1604,57 +1497,20 @@ impl App {
 		self.trigger_search_now();
 	}
 
-	/// 在表头显示当前排序方向（缺它用户不知道按什么排、是升还是降）。
 	fn update_sort_arrow(&self) {
+		let Some(header) = self.list.header() else { return };
+		let Ok(items) = header.items().iter() else { return };
 		let (sort, desc) = self.state.borrow().search.sort();
-		let active = match sort {
-			_ if matches!(self.state.borrow().mode, Mode::Du { .. }) => None,
-			SortKey::Name => Some(0usize),
-			SortKey::Path => Some(1),
-			SortKey::Size => Some(2),
-			SortKey::Mtime => Some(3),
-			_ => None,
-		};
-		let Some(header) = self.list.header() else {
-			return;
-		};
-		let Ok(items) = header.items().iter() else {
-			return;
-		};
+		let search = matches!(self.state.borrow().mode, Mode::Search);
 		for (i, item) in items.enumerate() {
-			let arrow = if Some(i) == active {
-				if desc {
-					gui::HeaderArrow::Desc
-				} else {
-					gui::HeaderArrow::Asc
-				}
-			} else {
+			let arrow = if !search || sort_from_column(i) != Some(sort) {
 				gui::HeaderArrow::None
+			} else if desc {
+				gui::HeaderArrow::Desc
+			} else {
+				gui::HeaderArrow::Asc
 			};
-			let _ = item.set_arrow(arrow);
-		}
-		self.update_header_labels();
-	}
-
-	fn update_header_labels(&self) {
-		let titles = match &self.state.borrow().mode {
-			Mode::Search => SEARCH_TITLES,
-			Mode::Du { .. } => ["名称", "路径", "大小", "文件数", "占用"],
-		};
-		let (sort, desc) = self.state.borrow().search.sort();
-		let active = match sort {
-			SortKey::Name => Some(0),
-			SortKey::Path => Some(1),
-			SortKey::Size => Some(2),
-			SortKey::Mtime => Some(3),
-			_ => None,
-		};
-		for (index, label) in self.header_labels.iter().enumerate() {
-			let mut text = titles[index].to_string();
-			if matches!(self.state.borrow().mode, Mode::Search) && active == Some(index) {
-				text.push_str(if desc { "  ↓" } else { "  ↑" });
-			}
-			let _ = label.hwnd().SetWindowText(&text);
+			item.set_arrow(arrow);
 		}
 	}
 
