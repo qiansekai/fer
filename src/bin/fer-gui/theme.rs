@@ -16,8 +16,11 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 // COLORREF 布局是 0x00BBGGRR（不是 RGB 顺序）。
 pub const BG: u32 = 0x002B_2B2B;
+pub const HEADER_BG: u32 = 0x0033_363B;
 pub const LIST_BG: u32 = 0x0020_2020;
-pub const EDIT_BG: u32 = 0x003B_3B3B;
+pub const EDIT_BG: u32 = 0x00D8_D8D8;
+pub const EDIT_FG: u32 = 0x0020_2020;
+pub const SELECT: u32 = 0x0096_5F2A;
 pub const FG: u32 = 0x00F4_F4F4;
 pub const FG_DIM: u32 = 0x00CC_CCCC;
 

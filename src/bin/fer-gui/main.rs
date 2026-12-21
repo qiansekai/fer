@@ -34,6 +34,7 @@ use query::{SearchState, SortKey, sort_from_column};
 
 const PAD: i32 = 8;
 const RESULTS_Y: i32 = 64;
+const HEADER_H: i32 = 22;
 const STATUS_H: i32 = 26;
 const TITLE_BASE: &str = "fer GUI";
 const SEARCH_TITLES: [&str; 5] = ["名称", "所在目录", "大小", "修改时间", "类型"];
@@ -128,6 +129,7 @@ struct App {
 	btn_history: gui::Button,
 	/// 行负载 = 结果序号（供键盘/右键按行定位，不依赖 ListView 的 uid）。
 	list: gui::ListView<usize>,
+	header_labels: Vec<gui::Label>,
 	chips: Vec<gui::CheckBox>,
 	btn_du: gui::Button,
 	lbl_status: gui::Label,
@@ -135,6 +137,7 @@ struct App {
 	/// 深色画刷（裸句柄；进程退出由系统回收）。
 	brush_bg: isize,
 	brush_edit: isize,
+	brush_header: isize,
 	/// 结果表小图标列表（裸句柄）与「文件类型 -> 图标序号」缓存。
 	icon_list: isize,
 	icons: Rc<RefCell<std::collections::HashMap<String, i32>>>,
@@ -282,9 +285,9 @@ impl App {
 		});
 
 		let list = gui::ListView::<usize>::new(&wnd, gui::ListViewOpts {
-			position: gui::dpi(0, RESULTS_Y),
-			size: gui::dpi(win_w, win_h - RESULTS_Y - STATUS_H),
-			control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS,
+			position: gui::dpi(0, RESULTS_Y + HEADER_H),
+			size: gui::dpi(win_w, win_h - RESULTS_Y - HEADER_H - STATUS_H),
+			control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS | co::LVS::NOCOLUMNHEADER,
 			control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER
 				| co::LVS_EX::LABELTIP | co::LVS_EX::INFOTIP,
 			window_ex_style: co::WS_EX::default(),
@@ -298,6 +301,7 @@ impl App {
 			],
 			..Default::default()
 		});
+		let header_labels = Self::build_header_labels(&wnd);
 
 		let button = |text: &str, y| gui::Button::new(&wnd, gui::ButtonOpts {
 			text,
@@ -346,12 +350,14 @@ impl App {
 			txt_query,
 			btn_history,
 			list,
+			header_labels,
 			chips,
 			btn_du,
 			lbl_status,
 			lbl_index,
 			brush_bg: theme::solid(theme::BG) as isize,
 			brush_edit: theme::solid(theme::EDIT_BG) as isize,
+			brush_header: theme::solid(theme::HEADER_BG) as isize,
 			icon_list,
 			icons: Rc::new(RefCell::new(std::collections::HashMap::new())),
 			client,
@@ -387,7 +393,22 @@ impl App {
 					text: label,
 					position: gui::dpi(PAD + [0, 59, 132, 191, 264, 338][i], 36),
 					size: gui::dpi(66, 24),
-					control_style: co::BS::AUTOCHECKBOX,
+					control_style: co::BS::AUTOCHECKBOX | co::BS::PUSHLIKE,
+					..Default::default()
+				})
+			})
+			.collect()
+	}
+
+	fn build_header_labels(wnd: &gui::WindowMain) -> Vec<gui::Label> {
+		SEARCH_TITLES
+			.iter()
+			.map(|title| {
+				gui::Label::new(wnd, gui::LabelOpts {
+					text: title,
+					position: gui::dpi(0, RESULTS_Y),
+					size: gui::dpi(120, HEADER_H),
+					control_style: co::SS::LEFT | co::SS::CENTERIMAGE | co::SS::NOTIFY,
 					..Default::default()
 				})
 			})
@@ -562,6 +583,15 @@ impl App {
 				Ok(())
 			}
 		});
+		for (index, label) in self.header_labels.iter().enumerate() {
+			label.on().stn_clicked({
+				let app = self.clone();
+				move || {
+					app.on_column_click(index);
+					Ok(())
+				}
+			});
+		}
 
 		if dark {
 			self.dark_events();
@@ -607,12 +637,24 @@ impl App {
 	}
 
 	fn dark_events(&self) {
+		self.wnd.on().wm_ctl_color_btn({
+			let app = self.clone();
+			move |p| {
+				unsafe {
+					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetBkMode, SetTextColor};
+					SetTextColor(p.hdc.ptr(), theme::FG);
+					SetBkColor(p.hdc.ptr(), theme::BG);
+					SetBkMode(p.hdc.ptr(), 1);
+					Ok(w::HBRUSH::from_ptr(app.brush_bg as *mut _))
+				}
+			}
+		});
 		self.wnd.on().wm_ctl_color_edit({
 			let app = self.clone();
 			move |p| {
 				unsafe {
 					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::FG);
+					SetTextColor(p.hdc.ptr(), theme::EDIT_FG);
 					SetBkColor(p.hdc.ptr(), theme::EDIT_BG);
 					Ok(w::HBRUSH::from_ptr(app.brush_edit as *mut _))
 				}
@@ -623,11 +665,78 @@ impl App {
 			move |p| {
 				unsafe {
 					use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
-					SetTextColor(p.hdc.ptr(), theme::FG_DIM);
-					SetBkColor(p.hdc.ptr(), theme::BG);
-					Ok(w::HBRUSH::from_ptr(app.brush_bg as *mut _))
+					let is_header = app
+						.header_labels
+						.iter()
+						.any(|label| label.hwnd().ptr() == p.hwnd.ptr());
+					let (text, back, brush) = if is_header {
+						(theme::FG_DIM, theme::HEADER_BG, app.brush_header)
+					} else {
+						(theme::FG_DIM, theme::BG, app.brush_bg)
+					};
+					SetTextColor(p.hdc.ptr(), text);
+					SetBkColor(p.hdc.ptr(), back);
+					Ok(w::HBRUSH::from_ptr(brush as *mut _))
 				}
 			}
+		});
+		if let Some(header) = self.list.header() {
+			let app = self.clone();
+			header.on().nm_custom_draw(move |p| {
+				use winsafe::co::{CDDS, CDRF};
+				if p.dwDrawStage == CDDS::PREPAINT {
+					return Ok(CDRF::NOTIFYITEMDRAW);
+				}
+				if p.dwDrawStage == CDDS::ITEMPREPAINT {
+					unsafe {
+						use windows_sys::Win32::Graphics::Gdi::{DrawTextW, FillRect, SetBkMode, SetTextColor};
+						let mut rc = windows_sys::Win32::Foundation::RECT {
+							left: p.rc.left,
+							top: p.rc.top,
+							right: p.rc.right,
+							bottom: p.rc.bottom,
+						};
+						FillRect(p.hdc.ptr(), &rc, app.brush_bg as *mut _);
+						SetTextColor(p.hdc.ptr(), theme::FG_DIM);
+						SetBkMode(p.hdc.ptr(), 1);
+						let index = p.dwItemSpec;
+						let mut title = match &app.state.borrow().mode {
+							Mode::Search => SEARCH_TITLES[index],
+							Mode::Du { .. } => ["名称", "路径", "大小", "文件数", "占用"][index],
+						}.to_string();
+						let (sort, desc) = app.state.borrow().search.sort();
+						let active = match sort {
+							SortKey::Name => 0,
+							SortKey::Path => 1,
+							SortKey::Size => 2,
+							SortKey::Mtime => 3,
+							_ => usize::MAX,
+						};
+						if matches!(app.state.borrow().mode, Mode::Search) && active == index {
+							title.push_str(if desc { "  ↓" } else { "  ↑" });
+						}
+						let text = w::WString::from_str(&title);
+						DrawTextW(p.hdc.ptr(), text.as_ptr(), -1, &mut rc, 0x0020 | 0x0004 | 0x0800);
+					}
+					return Ok(CDRF::SKIPDEFAULT);
+				}
+				Ok(CDRF::DODEFAULT)
+			});
+		}
+		self.list.on().nm_custom_draw(|p| {
+			use winsafe::co::{CDDS, CDRF};
+			if p.mcd.dwDrawStage == CDDS::PREPAINT {
+				return Ok(CDRF::NOTIFYITEMDRAW);
+			}
+			if p.mcd.dwDrawStage == CDDS::ITEMPREPAINT {
+				let selected = p.mcd.uItemState.raw() & winsafe::co::CDIS::SELECTED.raw() != 0;
+				p.clrText = unsafe { w::COLORREF::from_raw(theme::FG) };
+				p.clrTextBk = unsafe {
+					w::COLORREF::from_raw(if selected { theme::SELECT } else { theme::LIST_BG })
+				};
+				return Ok(CDRF::NEWFONT);
+			}
+			Ok(CDRF::DODEFAULT)
 		});
 	}
 
@@ -636,7 +745,7 @@ impl App {
 		theme::apply_window(self.wnd.hwnd().ptr());
 		theme::apply_control(self.list.hwnd().ptr(), "DarkMode_Explorer");
 		if let Some(header) = self.list.header() {
-			theme::apply_control(header.hwnd().ptr(), "DarkMode_ItemsView");
+									theme::apply_control(header.hwnd().ptr(), "DarkMode_ItemsView");
 		}
 		for control in [self.txt_query.hwnd(), self.btn_history.hwnd(), self.btn_du.hwnd()] {
 			theme::apply_control(control.ptr(), "DarkMode_Explorer");
@@ -1248,6 +1357,10 @@ impl App {
 				}
 			}
 		}
+		for (label, title) in self.header_labels.iter().zip(titles) {
+			let _ = label.hwnd().SetWindowText(title);
+		}
+		self.update_header_labels();
 	}
 
 	/// 按「文件类型」缓存图标序号；同一扩展名只取一次。
@@ -1279,7 +1392,23 @@ impl App {
 				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
 			);
 		}
+		self.layout_header();
 		self.layout_columns();
+	}
+
+	fn layout_header(&self) {
+		let Ok(cols) = self.list.cols().iter() else { return };
+		let mut left = 0;
+		for (label, col) in self.header_labels.iter().zip(cols) {
+			let Ok(width) = col.width() else { continue };
+			let _ = label.hwnd().SetWindowPos(
+				w::HwndPlace::None,
+				w::POINT { x: left, y: gui::dpi_y(RESULTS_Y) },
+				w::SIZE { cx: width as i32, cy: gui::dpi_y(HEADER_H) },
+				co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+			);
+			left += width as i32;
+		}
 	}
 
 	fn layout_columns(&self) {
@@ -1503,6 +1632,29 @@ impl App {
 				gui::HeaderArrow::None
 			};
 			let _ = item.set_arrow(arrow);
+		}
+		self.update_header_labels();
+	}
+
+	fn update_header_labels(&self) {
+		let titles = match &self.state.borrow().mode {
+			Mode::Search => SEARCH_TITLES,
+			Mode::Du { .. } => ["名称", "路径", "大小", "文件数", "占用"],
+		};
+		let (sort, desc) = self.state.borrow().search.sort();
+		let active = match sort {
+			SortKey::Name => Some(0),
+			SortKey::Path => Some(1),
+			SortKey::Size => Some(2),
+			SortKey::Mtime => Some(3),
+			_ => None,
+		};
+		for (index, label) in self.header_labels.iter().enumerate() {
+			let mut text = titles[index].to_string();
+			if matches!(self.state.borrow().mode, Mode::Search) && active == Some(index) {
+				text.push_str(if desc { "  ↓" } else { "  ↑" });
+			}
+			let _ = label.hwnd().SetWindowText(&text);
 		}
 	}
 
