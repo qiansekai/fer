@@ -276,10 +276,13 @@ curl -X POST http://127.0.0.1:19876/api/rescan
 - **菜单栏**：客户区自绘（Win10 的系统菜单栏无法跟随深色）—— 文件 / 编辑 / 视图 / 搜索 / 工具
 - **筛选 chip**：文件 / 目录 / 今天 / 本周 / >1MB / 隐藏 —— **开关语义**（再点即取消），
   同组互斥（文件 vs 目录、今天 vs 本周），按下态 = 该条件已启用
-- **结果表**：名称 / 所在目录 / 大小 / 修改时间 / 类型 + 文件图标；点击列头三态排序
-  （排序在服务端做，表头显示方向箭头）
+- **结果表**：虚拟列表（`LVS_OWNERDATA`，`LVN_GETDISPINFO` 按行号按需填充单元格，万级结果只渲染可见行）；
+  列 名称 / 所在目录 / 大小 / 修改时间 / 类型 + 文件图标；点击列头三态排序
+  （排序在服务端做，表头显示方向箭头）；键入名称可前缀定位（原生起点 + 回绕）
 - **深色模式**：跟随系统，按 WCAG 2.1 深色规范取色（背景 `#1E1E1E` / 主文字 `#E0E0E0` /
-  次要 `#A9A9AB`），列表滚动条同步深色
+  次要 `#A9A9AB`），列表滚动条同步深色；搜索框、按钮与筛选 chip 保留原生控件
+  （Edit / Button / CheckBox）的输入法、焦点与无障碍行为，仅由 `toolbar.rs` 自绘外观
+  （聚焦边框、空框提示、chip 勾选图标）
 - **行交互**：双击 = 资源管理器定位；右键 = 打开 / 定位 / 分析此目录占用 /
   复制路径·文件名·所在目录
 - **占用视图**：面包屑导航，`Backspace` 返回上级，列头切换 大小 / 文件数 / 占用
@@ -289,7 +292,7 @@ curl -X POST http://127.0.0.1:19876/api/rescan
 快捷键：`Enter` 立即搜索或打开选中项，`Ctrl+C` 复制聚焦行路径，`Ctrl+H` 最近查询，
 `Backspace` 占用视图返回上级，`Esc` 退出占用视图。
 
-模块接口契约见 `docs/gui/INTERFACES.md`。
+模块接口契约见 `docs/gui/INTERFACES.md`，Win32 实施要点与踩坑见 `docs/gui/WIN32-NOTES.md`。
 
 ## 架构
 
@@ -321,6 +324,8 @@ src/
 ├── fmt.rs      字节格式化（CLI 与 GUI 共用一份）
 ├── server.rs   axum HTTP API（无 Web UI；/api/feed 叠加 monitor 推送的 overlay）
 ├── bin/fer-gui/ 桌面 GUI（winsafe 手写 Win32；--features gui 才编译）
+│               theme.rs 配色/字体/深色适配、toolbar.rs 原生控件自绘、
+│               results.rs 虚拟列表按需回调、menu.rs 自绘菜单栏
 ├── lib.rs      库根：模块导出 + 共享辅助（导出 api/mem/du 等给两个 bin）
 └── main.rs     fer CLI（clap，--json 全局开关）
 ```
@@ -337,15 +342,16 @@ cargo test --test live_volume -- --ignored --nocapture   # 真实卷（需管理
 
 | 测试二进制 | 用例 | 默认行为 |
 |---|---:|---|
-| `src/lib.rs` 单元 | 184 | 全跑 |
-| `src/bin/fer-gui` 单元 | 127 | 123 跑 / 4 ignored（窗口相关） |
+| `src/lib.rs` 单元 | 193 | 全跑 |
+| `src/bin/fer-gui` 单元 | 128 | 124 跑 / 4 ignored（窗口相关） |
 | `tests/integration.rs` | 1 | 跑 |
 | `tests/query_state.rs` | 26 | 跑 |
 | `tests/live_serve.rs` | 5 | 全 ignored（需 serve 实例） |
 | `tests/api_contract.rs` | 4 | 全 ignored（需 serve 实例） |
 | `tests/live_volume.rs` | 3 | 全 ignored（需管理员） |
 
-2026-12-06 实测：`cargo test --features gui` = **334 passed / 0 failed / 16 ignored**。
+2026-12-21 实测：`cargo test --features gui` = **344 passed / 0 failed / 16 ignored**；
+`cargo clippy --all-targets --features gui -- -D warnings` 0 警告。
 另对独立 serve 实例运行 `live_serve` / `api_contract`，9 项通过。
 
 真实卷测试断言：MFT 扫描 >10 万文件、`hosts` 命中、**硬链接别名 System32\ntdll.dll 命中**、

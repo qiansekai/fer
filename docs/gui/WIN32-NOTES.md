@@ -17,6 +17,9 @@
 - `src/query.rs`    —— 搜索会话状态机（applogic 独占）
 - `src/serve_ctl.rs` —— serve 探测与自动拉起（applogic 独占）
 - `src/menu.rs`     —— 菜单栏定义与构建（命令 ID 2001..=2016，applogic 独占）
+- `src/theme.rs`    —— 深色模式三层叠加（uxtheme 序号导出 / DarkMode_* 主题 / DwmSetWindowAttribute）、配色与字体
+- `src/toolbar.rs`  —— 搜索框与按钮/chip 的原生控件自绘（仅改绘制，保留 Edit/CheckBox 行为）
+- `src/results.rs`  —— 结果虚拟列表：Row 抽象、LVN_GETDISPINFO 按需填格、键入定位
 - `src/history.rs`  —— 搜索历史（`%LOCALAPPDATA%\fer-gui\history.txt`，core-io 独占）
 - `tests/`          —— 集成测试（query 状态机 + 真实 serve 联调，后者 #[ignore]）
 - `scripts/gui_probe.ps1` —— 实机验收探针（按 pid 找窗口 → WM_SETTEXT 注入查询 → 截屏）
@@ -92,3 +95,35 @@ $env:HTTPS_PROXY='http://127.0.0.1:3067'   # 首次拉包
   **不改 fer 仓库代码**；GUI 侧不解析 dump、不依赖 dump 版本。
 - `/api/reveal` 是唯一会拉起进程的 fer 接口，fer 侧已有 Origin 校验；GUI 侧另有本地 `actions::reveal_in_explorer`。
 - serve 未运行时 GUI 必须给出明确状态（状态栏显示「serve 未连接」），不得崩溃。
+
+## 2026-12-21 深色工作区打磨 + 结果虚拟化
+
+对应提交 `e670f8b` / `bc0435c` / `e0f8d4d`（`src/bin/fer-gui/`，默认 `fer.exe` 不受影响）。
+
+- **结果虚拟化**（`results.rs` + `main.rs`）：ListView 改 `LVS::OWNERDATA`，
+  `LVN_GETDISPINFO` 只按行号取 `state.rows[index]` 填单元格，行号就是服务端排序后的下标；
+  `Row` 枚举统一 Search 命中与 du 节点（占用视图复用同一列表）；`LVN_ODFINDITEM` 支持键入定位
+  （前缀/精确 + `LVFI::WRAP` 回绕）。
+- **自绘只改外观，不换控件**（`toolbar.rs`）：保留原生 Edit / Button / CheckBox（输入法、焦点、
+  UIA 无障碍语义不变），用 NM_CUSTOMDRAW / 子类化绘制搜索框边框、空框提示、chip 勾选图标。
+  空 Edit 的占位提示在子类 `WM_PAINT` 里自绘，文本长度用 `WM_GETTEXTLENGTH` 判断
+  （空串返回 0，免受线程残留 LastError 影响），输入法组字期间回退默认绘制。
+- **虚拟列表数据写回的血案护栏**：`LVN_GETDISPINFO` 的 `pszText` 缓冲区容量是 `cchTextMax`（含结尾
+  NUL），用户给的文本超长要截断并补 NUL；截断位置正好落在 UTF-16 代理对中间时，丢弃最后一个
+  高代理项。`pszText` 为 NULL 或 `-1`（回调语义）时直接返回，不能解引用。单测
+  `list_text_fits_utf16_and_reserves_the_terminator` 覆盖。
+- **换行数据必须先就位**：`show_rows` 顺序为 `set_redraw(false)` → `set_count(0)` →
+  写入 `rows` → `set_count(n)` → `set_redraw(true)` → `InvalidateRect`。`set_count` 会同步触发
+  `LVN_GETDISPINFO`，rows 未就位会读到旧数据/越界；先归零再设新条数是为了同行数的新查询也能
+  清掉旧焦点、选择与滚动位置。
+- **圆角矩形自绘**：`RoundRect` 需要先 `SelectObject(STOCK_BRUSH::DC / STOCK_PEN::DC)`，再用
+  `SetDCBrushColor` / `SetDCPenColor` 上色，否则用的是系统默认白色画刷/黑画笔。
+- **父窗口 `WM_PAINT` 铺底色依赖 `WS_CLIPCHILDREN`**：子控件（输入框、列表、chip）区域被排除在
+  父窗口绘制区外，所以 `fill(dc, client, BG)` 不会盖住子控件；别去掉这个样式。
+- **空闲泵**：常驻 200ms 心跳 + 输入防抖/后台回包时 `SetTimer(.., 1ms)` 立即加速；不要完全
+  `KillTimer`（试过，`on_query_changed` 无法可靠重启泵 → 输入后界面永不刷新）。
+- **feature 面**：`Cargo.toml` 的 `gui` feature 额外挂 `windows-sys` 的 `Win32_System_Registry`、
+  `Win32_UI_Accessibility`、`Win32_UI_Controls`（主 bin 与 GUI 共用 Cargo features，无法按 bin 拆分）。
+- **验证（2026-12-21）**：`cargo test --features gui` = 344 passed / 0 failed / 16 ignored；
+  `cargo clippy --all-targets --features gui -- -D warnings` 0 警告；`target-gnu\release\fer-gui.exe`
+  已重新构建（922,117 字节）。
